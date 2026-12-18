@@ -36,10 +36,13 @@ done
 
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 if [ "$DRY_RUN" -eq 0 ]; then
-	[ "$BRANCH" = "main" ] || die "releases must be created from branch main (current: $BRANCH)"
+	case "$BRANCH" in
+		main|production) ;;
+		*) die "releases must be created from branch main or production (current: $BRANCH)" ;;
+	esac
 	[ -z "$(git status --porcelain)" ] || die "working tree has uncommitted changes; commit or stash them first"
-	git fetch --quiet --tags origin main || die "failed to fetch origin main and tags"
-	git merge-base --is-ancestor origin/main HEAD || die "local main is behind origin/main; pull/rebase first"
+	git fetch --quiet --tags origin "$BRANCH" || die "failed to fetch origin $BRANCH and tags"
+	git merge-base --is-ancestor "origin/$BRANCH" HEAD || die "local $BRANCH is behind origin/$BRANCH; pull/rebase first"
 fi
 
 # Collect latest version from Cargo.toml, local/remote git tags, and GitHub Releases (when available).
@@ -116,6 +119,6 @@ cargo update --workspace --quiet
 git add Cargo.toml Cargo.lock
 git commit --quiet -m "chore(release): $TAG"
 git tag -a "$TAG" -m "$TITLE"
-git push --atomic origin main "refs/tags/$TAG"
+git push --atomic origin "$BRANCH" "refs/tags/$TAG"
 
-echo "Pushed main and $TAG. GitHub Actions will build and publish \"$TITLE\"."
+echo "Pushed $BRANCH and $TAG. GitHub Actions will build and publish \"$TITLE\"."
