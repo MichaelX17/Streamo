@@ -1,0 +1,81 @@
+[package]
+name = "streamo-platform"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Capa segura sobre las APIs nativas del sistema que usa Streamo (todo el FFI `unsafe` vive aquí)."
+publish = false
+
+[lib]
+name = "platform"
+
+[dependencies]
+log = "0.4.35"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cosmic-text = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
+tiny-skia = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "cuda"] }
+pollster = "0.4"
+x11rb = "0.13"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security_Credentials",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-audio-toolbox = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-image = "0.3"
+objc2-core-media = "0.3"
+objc2-core-text = "0.3"
+objc2-core-video = { version = "0.3", features = ["objc2-io-surface", "objc2-metal"] }
+objc2-foundation = "0.3"
+objc2-io-surface = "0.3"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-screen-capture-kit = "0.3"
+objc2-video-toolbox = "0.3"
+objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }

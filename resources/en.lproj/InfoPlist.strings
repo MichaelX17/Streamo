@@ -1,0 +1,5 @@
+/* macOS permission prompts, in English. */
+"NSCameraUsageDescription" = "Streamo uses the camera as a video source for your streams and recordings.";
+"NSMicrophoneUsageDescription" = "Streamo uses the microphone as an audio source for your streams and recordings.";
+"NSScreenCaptureUsageDescription" = "Streamo captures the screens and windows you add as sources.";
+"NSAudioCaptureUsageDescription" = "Streamo captures system audio to include it in your streams.";

@@ -1,0 +1,47 @@
+// Win32 resources for streamo.exe (compiled by build.rs via embed-resource).
+// Uses numeric constants so both MSVC rc.exe and GNU windres compile without SDK header quirks.
+
+#ifndef STREAMO_VER_MAJOR
+#define STREAMO_VER_MAJOR 0
+#endif
+#ifndef STREAMO_VER_MINOR
+#define STREAMO_VER_MINOR 4
+#endif
+#ifndef STREAMO_VER_PATCH
+#define STREAMO_VER_PATCH 0
+#endif
+#ifndef STREAMO_VER_STR
+#define STREAMO_VER_STR "0.4.0"
+#endif
+
+1 ICON "streamo.ico"
+1 24 "streamo.manifest"
+
+1 VERSIONINFO
+FILEVERSION     STREAMO_VER_MAJOR,STREAMO_VER_MINOR,STREAMO_VER_PATCH,0
+PRODUCTVERSION  STREAMO_VER_MAJOR,STREAMO_VER_MINOR,STREAMO_VER_PATCH,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "midudev\0"
+            VALUE "FileDescription",  "Streamo - Live Streaming Studio\0"
+            VALUE "FileVersion",      STREAMO_VER_STR "\0"
+            VALUE "InternalName",     "streamo\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Miguel Angel Duran (midudev). GPL-3.0.\0"
+            VALUE "OriginalFilename", "streamo.exe\0"
+            VALUE "ProductName",      "Streamo\0"
+            VALUE "ProductVersion",   STREAMO_VER_STR "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

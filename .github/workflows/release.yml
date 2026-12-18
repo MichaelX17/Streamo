@@ -1,0 +1,253 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.4.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve tag and version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: tag must match vX.Y.Z (got: $TAG)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux AppImage
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            curl \
+            desktop-file-utils \
+            file \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - name: Install appimagetool (FUSE-free)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+          (cd /tmp && /tmp/appimagetool.AppImage --appimage-extract >/dev/null)
+          sudo ln -sf /tmp/squashfs-root/AppRun /usr/local/bin/appimagetool
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux AppImage
+        shell: bash
+        env:
+          STREAMO_TWITCH_CLIENT_ID: ${{ secrets.STREAMO_TWITCH_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [ -z "${STREAMO_TWITCH_CLIENT_ID:-}" ]; then
+            EXTRA_FLAGS="--dry-run"
+          fi
+          ./scripts/package-linux.sh --appimage-only ${EXTRA_FLAGS}
+          ls -lh dist/Streamo-*.AppImage*
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: |
+            dist/Streamo-*.AppImage
+            dist/Streamo-*.AppImage.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installer
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Ensure NSIS (makensis) is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+            } else {
+              choco install -y nsis --no-progress
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+            }
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows NSIS installer and portable zip
+        shell: pwsh
+        env:
+          STREAMO_TWITCH_CLIENT_ID: ${{ secrets.STREAMO_TWITCH_CLIENT_ID }}
+        run: |
+          $args = @()
+          if ([string]::IsNullOrWhiteSpace($env:STREAMO_TWITCH_CLIENT_ID)) {
+            $args += "-DryRun"
+          }
+          ./scripts/package-windows.ps1 @args
+          if (-not (Test-Path "dist\Streamo-*-windows-*-setup.exe")) {
+            throw "Windows NSIS installer was not generated"
+          }
+          Get-ChildItem dist\
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            dist/Streamo-*-windows-*-setup.exe
+            dist/Streamo-*-windows-*-setup.exe.sha256
+            dist/Streamo-*-windows-*.zip
+            dist/Streamo-*-windows-*.zip.sha256
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Disk Image (DMG)
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Streamo.app, DMG, and ZIP
+        shell: bash
+        env:
+          STREAMO_TWITCH_CLIENT_ID: ${{ secrets.STREAMO_TWITCH_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          ./scripts/bundle.sh --no-install
+          ./scripts/package-macos-dmg.sh "$VERSION"
+          ZIP="dist/Streamo-${VERSION}-macos-arm64.zip"
+          ditto -c -k --keepParent dist/Streamo.app "$ZIP"
+          (cd dist && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
+          ls -lh dist/Streamo-*.dmg* dist/Streamo-*.zip*
+
+      - name: Upload macOS DMG and ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: |
+            dist/Streamo-*-macos-*.dmg
+            dist/Streamo-*-macos-*.dmg.sha256
+            dist/Streamo-*-macos-*.zip
+            dist/Streamo-*-macos-*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history for release notes
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate formal release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release-notes.sh "${{ needs.prepare.outputs.version }}" release-notes.md
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          TITLE="Streamo - ${TAG}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --verify-tag \
+              --title "$TITLE" \
+              --notes-file release-notes.md
+          fi

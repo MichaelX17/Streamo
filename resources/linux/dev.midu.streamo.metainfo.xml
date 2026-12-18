@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.midu.streamo</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Streamo</name>
+  <summary>Lightweight live streaming and recording studio</summary>
+  <summary xml:lang="es">Estudio ligero de streaming y grabación en directo</summary>
+  <description>
+    <p>
+      Streamo is a native, lightweight streaming and recording studio with hardware-accelerated
+      compositing, multi-destination RTMP/RTMPS output, Twitch Enhanced Broadcasting, dual
+      horizontal and vertical canvases, live chat overlays, and local MP4/FLV recording.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.midu.streamo.desktop</launchable>
+  <url type="homepage">https://midu.live</url>
+  <url type="bugtracker">https://github.com/__KEEP_GH_REPO_STREAMO__/issues</url>
+  <developer id="dev.midu">
+    <name>Miguel Ángel Durán (midudev)</name>
+  </developer>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Recorder</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

@@ -1,0 +1,85 @@
+[package]
+name = "streamo"
+version = "0.4.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+arrayvec = "0.7.8"
+async-channel = "2.5.0"
+bytes = "1.12.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+getrandom = "0.3"
+gpui-kit = "0.10.0"
+log = "0.4.35"
+parking_lot = "0.13.0"
+platform = { package = "streamo-platform", path = "crates/platform" }
+rustls = "0.23"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11"
+tempfile = "3.27.0"
+webpki-roots = "1.0.12"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+image = { version = "0.25", default-features = false }
+pollster = "0.4"
+wgpu = "30.0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-image = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-foundation = "0.3"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+
+[workspace]
+members = ["crates/platform"]
+exclude = ["vendor"]
+
+# Parches locales del renderizador y la interfaz (ver vendor/*/MIDULIVE.md).
+[patch.crates-io]
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre = { path = "vendor/gpui-pre" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Los tests compilan el crate sin optimizar: con opt-level ≥ 1 rustc añade ThinLTO
+# local, que se llevaba más de la mitad de cada recompilación. Las dependencias
+# siguen en opt-level 2 (heredan `profile.dev.package."*"`) y la suite tarda lo mismo.
+[profile.test]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+# test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).
+gpui-pre = { version = "=0.3.12", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }

@@ -1,0 +1,42 @@
+# Build & packaging outputs
+/target/
+/dist/
+*.AppImage
+*.deb
+*.dmg
+*.sha256
+
+# Secrets & local environment/runtime config
+.env
+.env.*
+config.json
+*.key
+*.pem
+*.p12
+*.mobileprovision
+
+# Cloudflare / Wrangler local state
+.cloudflare/
+.wrangler/
+
+# Python & tool caches (e.g. .agents/skills/*/verify.py)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS, editor & temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+*.orig
+*.log
+core
+core.*
+vgcore.*

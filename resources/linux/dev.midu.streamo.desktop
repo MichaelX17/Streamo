@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Streamo
+GenericName=Live Streaming Studio
+GenericName[es]=Estudio de streaming en directo
+Comment=Lightweight live streaming and recording studio
+Comment[es]=Estudio ligero de streaming y grabación en directo
+Exec=streamo %U
+Icon=streamo
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=stream;streaming;twitch;youtube;rtmp;obs;recording;broadcast;
+StartupWMClass=streamo
+StartupNotify=true

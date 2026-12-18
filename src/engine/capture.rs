@@ -1,0 +1,266 @@
+//! Tipos comunes de captura de vídeo.
+
+use super::sys::PixelBuffer;
+use crate::config::{BrowserSource, SourceKind};
+use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// Pantalla que se captura.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum DisplayRef {
+    /// Fuentes antiguas, sin UUID: el `CGDirectDisplayID`.
+    Id(u32),
+    /// Se busca por su UUID cada vez que se abre: su id cambia si se apaga y
+    /// vuelve, y otra pantalla puede quedarse con el anterior.
+    Uuid(String),
+}
+
+impl DisplayRef {
+    pub fn of(display_id: u32, uuid: Option<&str>) -> Self {
+        match uuid {
+            Some(uuid) if !uuid.is_empty() => DisplayRef::Uuid(uuid.to_string()),
+            _ => DisplayRef::Id(display_id),
+        }
+    }
+
+    /// El id que tiene ahora entre `ids`, si está.
+    pub fn resolve(&self, ids: impl IntoIterator<Item = u32>, uuid_of: impl Fn(u32) -> String) -> Option<u32> {
+        let mut ids = ids.into_iter();
+        match self {
+            DisplayRef::Id(id) => ids.find(|candidate| candidate == id),
+            DisplayRef::Uuid(uuid) => ids.find(|id| uuid_of(*id).eq_ignore_ascii_case(uuid)),
+        }
+    }
+}
+
+/// Identifica una sesión de captura; varias fuentes pueden compartir la misma.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum CaptureKey {
+    Display { display: DisplayRef, cursor: bool },
+    Window(u32),
+    Camera(String),
+    /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
+    Video(String),
+    /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
+    Browser(BrowserSource),
+}
+
+impl CaptureKey {
+    pub fn for_source(kind: &SourceKind) -> Option<Self> {
+        match kind {
+            SourceKind::Display { display_id, show_cursor, uuid } => {
+                Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
+            }
+            SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
+            SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
+            SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
+            SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Frames con PTS futuro que se retienen como mucho por captura.
+const MAX_SCHEDULED: usize = 12;
+
+/// Identidad de la publicación, incluso si CoreVideo recicla la IOSurface
+/// o se reabre la captura. El sello se lee bajo el mismo cerrojo que la imagen.
+fn next_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Último frame de una captura. La generación permite saltarse la
+/// composición cuando nada ha cambiado.
+#[derive(Default)]
+pub struct FrameSlot {
+    /// Sesión abierta para otra escena. No se cierra al bajar la cadencia.
+    pub standby: AtomicBool,
+    last_standby_ns: AtomicU64,
+    pub video_users: AtomicUsize,
+    frame: Mutex<Option<(PixelBuffer, u64)>>,
+    scheduled: Mutex<VecDeque<(Instant, PixelBuffer)>>,
+    generation: AtomicU64,
+    fresh: Condvar,
+}
+
+impl FrameSlot {
+    /// AVCapture sigue caliente para cambiar de escena sin renegociar la
+    /// cámara. En espera basta una imagen reciente, sin retener toda la cola.
+    pub fn camera_due(&self, now: u64) -> bool {
+        if !self.standby.load(Ordering::Relaxed) {
+            return true;
+        }
+        let last = self.last_standby_ns.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 200_000_000 {
+            return false;
+        }
+        self.last_standby_ns.store(now, Ordering::Relaxed);
+        true
+    }
+
+    pub fn publish(&self, frame: PixelBuffer) {
+        let previous = self.frame.lock().replace((frame, next_stamp()));
+        self.generation.fetch_add(1, Ordering::Release);
+        self.fresh.notify_all();
+        // Soltar un frame devuelve su IOSurface (una llamada al kernel): fuera del cerrojo.
+        drop(previous);
+    }
+
+    /// El compositor elige la imagen por su PTS en el mismo tick para ambos lienzos.
+    pub fn schedule(&self, at: Instant, frame: PixelBuffer) {
+        let mut queue = self.scheduled.lock();
+        // Un dispositivo puede reiniciar su reloj al reconectarse.
+        while queue.back().is_some_and(|(time, _)| *time >= at) {
+            queue.pop_back();
+        }
+        // Aun con la ventana oculta hay que devolver superficies a la captura.
+        let now = Instant::now();
+        let expired = queue.partition_point(|(time, _)| *time <= now);
+        queue.drain(..expired.saturating_sub(1));
+        if queue.len() == MAX_SCHEDULED {
+            queue.pop_front();
+        }
+        queue.push_back((at, frame));
+    }
+
+    pub fn present_through(&self, at: Instant) {
+        // Los frames vencidos se sueltan sin el cerrojo, que la captura necesita para entregar.
+        let mut stale = arrayvec::ArrayVec::<PixelBuffer, MAX_SCHEDULED>::new();
+        let mut latest = None;
+        {
+            let mut queue = self.scheduled.lock();
+            let due = queue.partition_point(|(time, _)| *time <= at);
+            for (_, frame) in queue.drain(..due) {
+                if let Some(previous) = latest.replace(frame) {
+                    stale.push(previous);
+                }
+            }
+        }
+        if let Some(frame) = latest {
+            self.publish(frame);
+        }
+        drop(stale);
+    }
+
+    pub fn get(&self) -> Option<PixelBuffer> {
+        self.stamped().map(|(frame, _)| frame)
+    }
+
+    pub fn stamped(&self) -> Option<(PixelBuffer, u64)> {
+        self.frame.lock().clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Espera (como mucho `timeout`) a un frame posterior a la generación `after`.
+    /// Devuelve el frame y su generación.
+    pub fn wait_newer(&self, after: u64, timeout: Duration) -> Option<(PixelBuffer, u64)> {
+        let mut frame = self.frame.lock();
+        if self.generation() == after {
+            self.fresh.wait_for(&mut frame, timeout);
+        }
+        let generation = self.generation();
+        if generation == after {
+            return None;
+        }
+        frame.clone().map(|(f, _)| (f, generation))
+    }
+}
+
+/// Frame con la máscara de la persona calculada sobre él (quitar el fondo).
+#[derive(Default)]
+pub struct MaskedSlot {
+    /// Cada entrada que aporta píxeles (ambos lienzos y escenas del fundido).
+    consumers: AtomicUsize,
+    pair: Mutex<Option<(PixelBuffer, PixelBuffer, u64)>>,
+    generation: AtomicU64,
+}
+
+impl MaskedSlot {
+    pub fn acquire(&self) {
+        self.consumers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn release(&self) {
+        self.consumers.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn needed(&self) -> bool {
+        self.consumers.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer) {
+        *self.pair.lock() = Some((frame, mask, next_stamp()));
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<(PixelBuffer, PixelBuffer, u64)> {
+        self.pair.lock().clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standby_camera_reacts_to_the_first_foreground_frame() {
+        let slot = FrameSlot::default();
+        slot.standby.store(true, Ordering::Relaxed);
+        assert!(slot.camera_due(1));
+        assert!(!slot.camera_due(100_000_001));
+        assert!(slot.camera_due(200_000_001));
+        slot.standby.store(false, Ordering::Relaxed);
+        assert!(slot.camera_due(200_000_002));
+    }
+
+    #[test]
+    fn displays_are_found_again_by_uuid_after_their_id_changes() {
+        let uuid_of = |id: u32| match id {
+            9 => "AAAA-MSI".to_string(),
+            3 => "BBBB-MSI".to_string(),
+            _ => String::new(),
+        };
+        // Se apagó (era la 2) y volvió como la 9.
+        let screen = DisplayRef::of(2, Some("aaaa-msi"));
+        assert_eq!(screen.resolve([1, 3, 9], uuid_of), Some(9));
+        assert_eq!(screen.resolve([1, 3], uuid_of), None, "si no está, no se captura otra");
+        // Sin UUID sólo vale su id.
+        assert_eq!(DisplayRef::of(2, None).resolve([1, 9], uuid_of), None);
+        assert_eq!(DisplayRef::of(3, Some("")).resolve([1, 3], uuid_of), Some(3));
+    }
+
+    #[test]
+    fn presentation_uses_the_frame_due_at_the_shared_tick() {
+        use crate::engine::sys::{FrameBufferPool, FrameColorMatrix, PixelFormat};
+        let pool = FrameBufferPool::new(16, 16, PixelFormat::Bgra8, FrameColorMatrix::Bt709Video).unwrap();
+        let slot = FrameSlot::default();
+        let start = Instant::now() + Duration::from_secs(1);
+        let frames = std::array::from_fn::<_, 3, _>(|_| PixelBuffer::from(pool.next().unwrap()));
+        for (i, frame) in frames.iter().enumerate() {
+            slot.schedule(start + Duration::from_millis(16 * i as u64), frame.clone());
+        }
+        slot.present_through(start - Duration::from_nanos(1));
+        assert!(slot.get().is_none());
+        slot.present_through(start);
+        assert_eq!(slot.get().unwrap(), frames[0]);
+        slot.present_through(start + Duration::from_millis(40));
+        assert_eq!(slot.get().unwrap(), frames[2]);
+        assert_eq!(slot.generation(), 2);
+    }
+
+    #[test]
+    fn wait_newer_times_out_without_frames() {
+        let slot = FrameSlot::default();
+        assert!(slot.wait_newer(0, Duration::from_millis(5)).is_none());
+    }
+}
