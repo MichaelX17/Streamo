@@ -257,7 +257,9 @@ pub(super) fn direct_preview(frame: &PixelBuffer, w: u32, h: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use metal::{Compositor, chat_size, countdown_size, image_size};
+pub use metal::{Compositor, countdown_size, image_size};
+#[cfg(all(target_os = "macos", test))]
+pub use metal::chat_size;
 
 #[cfg(not(target_os = "macos"))]
 #[allow(unused_imports)]

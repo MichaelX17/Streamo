@@ -6,8 +6,10 @@ pub use platform::cf::{as_cfdict, dict, set_bool};
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 #[cfg(not(target_os = "macos"))]
 pub use platform::frame::{ColorMatrix, FrameBuffer as PixelBuffer};
+#[cfg(any(not(target_os = "macos"), test))]
+pub use platform::frame::FrameBufferMut;
 pub use platform::frame::{
-    ColorMatrix as FrameColorMatrix, FrameBuffer, FrameBufferMut, FrameBufferPool, PixelFormat,
+    ColorMatrix as FrameColorMatrix, FrameBuffer, FrameBufferPool, PixelFormat,
 };
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que

@@ -15,7 +15,8 @@
 #endif
 
 1 ICON "streamo.ico"
-1 24 "streamo.manifest"
+// Note: gpui already embeds a process manifest (resource type 24, id 1);
+// embedding a second manifest here causes MSVC CVTRES CVT1100 duplicate resource.
 
 1 VERSIONINFO
 FILEVERSION     STREAMO_VER_MAJOR,STREAMO_VER_MINOR,STREAMO_VER_PATCH,0
