@@ -6,7 +6,7 @@
 use crate::audio_resample::{PcmBlockQueue, aac_lc_audio_specific_config};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_AACMFTEncoder, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    AACMFTEncoder, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -78,7 +78,7 @@ impl AacEncoder {
 
         let init = (|| -> windows::core::Result<IMFTransform> {
             // SAFETY: COM y Media Foundation están inicializados en este proceso.
-            let mft: IMFTransform = unsafe { CoCreateInstance(&CLSID_AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }?;
+            let mft: IMFTransform = unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }?;
 
             // SAFETY: `MFCreateMediaType` crea un descriptor de formato nuevo.
             let out_type = unsafe { MFCreateMediaType() }?;

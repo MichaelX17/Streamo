@@ -37,7 +37,8 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{Interface, VARIANT};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::Interface;
 
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
@@ -439,8 +440,8 @@ fn drain_outputs(state: &mut MfEncoderState, callback: &EncodedFrameCallback) ->
         // SAFETY: `buffers` contiene un descriptor `MFT_OUTPUT_DATA_BUFFER` válido.
         let res = unsafe { state.mft.ProcessOutput(0, &mut buffers, &mut status) };
 
-        let sample_opt = std::mem::ManuallyDrop::into_inner(buffers[0].pSample);
-        let _events = std::mem::ManuallyDrop::into_inner(buffers[0].pEvents);
+        let sample_opt = std::mem::ManuallyDrop::into_inner(buffers[0].pSample.clone());
+        let _events = std::mem::ManuallyDrop::into_inner(buffers[0].pEvents.clone());
 
         match res {
             Ok(()) => {

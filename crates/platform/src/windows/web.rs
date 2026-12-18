@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IStream, STREAM_SEEK_SET,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, TranslateMessage, WM_APP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
-use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, w};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR, w};
 
 const WM_WEB_TASK: u32 = WM_APP + 1;
 const COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG: u32 = 0;

@@ -37,6 +37,4 @@ desktop.ini
 *.bak
 *.orig
 *.log
-core
-core.*
 vgcore.*
