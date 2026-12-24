@@ -80,7 +80,7 @@ pub(crate) trait CompositorBackend: Sized {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<Self::Pending>;
@@ -116,6 +116,7 @@ impl Uniforms {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(in crate::engine::compositor) enum LayerContent {
     Color(u32),
     Frame(LayerFrame),
@@ -163,6 +164,95 @@ pub(super) struct Shape {
     pub(super) border_rgb: u32,
 }
 
+/// Efecto de transición ya evaluado para el instante actual del compositor.
+#[derive(Clone, Debug)]
+pub enum TransitionEffect {
+    Fade { opacity: f32 },
+    Slide { direction: crate::config::TransitionDirection, progress: f32 },
+    Swipe { direction: crate::config::TransitionDirection, progress: f32 },
+    LumaWipe { progress: f32, softness: f32, mask: Option<PixelBuffer> },
+    Stinger { progress: f32, cut_point: f32 },
+}
+
+/// Construye las 1–2 capas de mezcla final para cualquier [`TransitionEffect`] (compartido por wgpu y Metal).
+pub(in crate::engine::compositor) fn build_transition_layers(
+    first_content: LayerContent,
+    second_content: Option<LayerContent>,
+    canvas: (u32, u32),
+    effect: &TransitionEffect,
+) -> arrayvec::ArrayVec<Layer, 2> {
+    use crate::config::TransitionDirection;
+    let mut layers = arrayvec::ArrayVec::<Layer, 2>::new();
+    let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+    let full = |content: LayerContent, x: f32, y: f32, w: f32, h: f32, opacity: f32, region: [f32; 4], fx: LayerFx| Layer {
+        content,
+        x,
+        y,
+        w,
+        h,
+        opacity,
+        region,
+        fx,
+    };
+
+    match effect {
+        TransitionEffect::Fade { opacity } => {
+            let first_opacity = if second_content.is_some() { 1.0 } else { *opacity };
+            layers.push(full(first_content, 0.0, 0.0, cw, ch, first_opacity, FULL_REGION, LayerFx::default()));
+            if let Some(second) = second_content {
+                layers.push(full(second, 0.0, 0.0, cw, ch, *opacity, FULL_REGION, LayerFx::default()));
+            }
+        }
+        TransitionEffect::Slide { direction, progress } => {
+            let p = progress.clamp(0.0, 1.0);
+            let ((x1, y1), (x2, y2)) = match direction {
+                TransitionDirection::Left => ((-p * cw, 0.0), ((1.0 - p) * cw, 0.0)),
+                TransitionDirection::Right => ((p * cw, 0.0), ((p - 1.0) * cw, 0.0)),
+                TransitionDirection::Up => ((0.0, -p * ch), (0.0, (1.0 - p) * ch)),
+                TransitionDirection::Down => ((0.0, p * ch), (0.0, (p - 1.0) * ch)),
+            };
+            layers.push(full(first_content, x1, y1, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            if let Some(second) = second_content {
+                layers.push(full(second, x2, y2, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            }
+        }
+        TransitionEffect::Swipe { direction, progress } => {
+            let p = progress.clamp(0.0, 1.0);
+            layers.push(full(first_content, 0.0, 0.0, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            if let Some(second) = second_content
+                && p > 0.0001
+            {
+                let (x, y, w, h, region) = match direction {
+                    TransitionDirection::Left => ((1.0 - p) * cw, 0.0, p * cw, ch, [1.0 - p, 0.0, 1.0, 1.0]),
+                    TransitionDirection::Right => (0.0, 0.0, p * cw, ch, [0.0, 0.0, p, 1.0]),
+                    TransitionDirection::Up => (0.0, (1.0 - p) * ch, cw, p * ch, [0.0, 1.0 - p, 1.0, 1.0]),
+                    TransitionDirection::Down => (0.0, 0.0, cw, p * ch, [0.0, 0.0, 1.0, p]),
+                };
+                layers.push(full(second, x, y, w, h, 1.0, region, LayerFx::default()));
+            }
+        }
+        TransitionEffect::LumaWipe { progress, softness, mask } => {
+            layers.push(full(first_content, 0.0, 0.0, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            if let Some(second) = second_content {
+                let fx = LayerFx {
+                    person: mask.clone(),
+                    luma_wipe: Some((progress.clamp(0.0, 1.0), softness.clamp(0.01, 1.0))),
+                    ..LayerFx::default()
+                };
+                layers.push(full(second, 0.0, 0.0, cw, ch, 1.0, FULL_REGION, fx));
+            }
+        }
+        TransitionEffect::Stinger { progress, cut_point } => {
+            if *progress < *cut_point || second_content.is_none() {
+                layers.push(full(first_content, 0.0, 0.0, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            } else if let Some(second) = second_content {
+                layers.push(full(second, 0.0, 0.0, cw, ch, 1.0, FULL_REGION, LayerFx::default()));
+            }
+        }
+    }
+    layers
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LayerFx {
     /// Máscara de la persona (quitar el fondo).
@@ -174,6 +264,8 @@ pub(super) struct LayerFx {
     pub(super) shadow: Option<(f32, f32)>,
     /// Coordenadas verticales locales (0..1) del borde transparente y el opaco.
     pub(super) fade: Option<(f32, f32)>,
+    /// Barrido por luminancia `(progreso 0..1, suavizado 0.01..1)`.
+    pub(super) luma_wipe: Option<(f32, f32)>,
 }
 
 /// Una capa ya resuelta: contenido + rectángulo de destino en coordenadas de lienzo.
@@ -298,7 +390,7 @@ mod wgpu_tests {
             let row_bytes = (w as usize / 2) * 2;
             for y in 0..(h as usize / 2) {
                 let row = pc.row_mut(y, row_bytes);
-                for pair in row.chunks_exact_mut(2) {
+                for pair in row.as_chunks_mut::<2>().0 {
                     pair[0] = cb_val;
                     pair[1] = cr_val;
                 }
@@ -340,6 +432,10 @@ mod wgpu_tests {
             crop,
             effects,
             vertical: None,
+            camera_settings: Default::default(),
+            media_options: Default::default(),
+            text_style: Default::default(),
+            obs_video_filters: Vec::new(),
         }
     }
 
@@ -348,7 +444,15 @@ mod wgpu_tests {
     }
 
     fn make_scene(id: u64, name: &str, sources: Vec<Source>) -> Scene {
-        Scene { id, name: name.into(), sources }
+        Scene {
+            id,
+            name: name.into(),
+            sources,
+            visible: true,
+            locked: false,
+            color: None,
+            transition_override: None,
+        }
     }
 
     #[test]
@@ -504,7 +608,7 @@ mod wgpu_tests {
             main_comp.compose(&scene_a, |_| Some(SourceFrame { stamp: 3, frame: nv12_red.clone(), person: None }));
         let layers_b = main_comp.compose(&scene_b, |_| None);
         let (prog, prev) = main_comp
-            .render_transition(&layers_a, Some(&layers_b), 0.5, Target::Program, Some((32, 18)))
+            .render_transition(&layers_a, Some(&layers_b), &TransitionEffect::Fade { opacity: 0.5 }, Target::Program, Some((32, 18)))
             .expect("transition");
         assert_eq!((prog.width(), prog.height()), (64, 36));
         assert_eq!(prog.pixel_format(), Some(PixelFormat::Nv12));
@@ -523,5 +627,98 @@ mod wgpu_tests {
         assert_eq!((v_out.width(), v_out.height()), (36, 64));
         let [vb, vg, vr, _] = bgra_pixel(&v_out, 18, 32);
         assert!(vg >= 250 && vr <= 2 && vb <= 2, "vertical bgra=({vb},{vg},{vr})");
+    }
+
+    #[test]
+    fn hidden_scene_renders_empty_black_output() {
+        let res = MetalResources::prepare().expect("wgpu adapter");
+        let mut comp = Compositor::new(res);
+        comp.set_canvas(64, 64);
+        let mut scene = make_scene(9, "hidden", vec![color_source(1, 0xFF0000, 64.0, 64.0, 1.0)]);
+        scene.visible = false;
+        let layers = comp.compose(&scene, |_| None);
+        assert!(layers.is_empty(), "una escena oculta no debe producir capas");
+        let preview = comp.render(&layers, Target::Preview(64, 64)).expect("preview");
+        let [b, g, r, _] = bgra_pixel(&preview, 32, 32);
+        assert_eq!((r, g, b), (0, 0, 0));
+    }
+
+    #[test]
+    fn slide_swipe_luma_wipe_and_stinger_transitions_render_cleanly_on_wgpu() {
+        use crate::config::TransitionDirection;
+        let res = MetalResources::prepare().expect("wgpu adapter");
+        let mut comp = Compositor::new(res);
+        comp.set_canvas(64, 64);
+        let red = make_scene(10, "red", vec![color_source(1, 0xFF0000, 64.0, 64.0, 1.0)]);
+        let blue = make_scene(11, "blue", vec![color_source(2, 0x0000FF, 64.0, 64.0, 1.0)]);
+        let l_red = comp.compose(&red, |_| None);
+        let l_blue = comp.compose(&blue, |_| None);
+
+        // Slide Left @ 50%: mitad izquierda roja, mitad derecha azul.
+        let (slide, _) = comp
+            .render_transition(
+                &l_red,
+                Some(&l_blue),
+                &TransitionEffect::Slide { direction: TransitionDirection::Left, progress: 0.5 },
+                Target::Preview(64, 64),
+                None,
+            )
+            .expect("slide");
+        let [b1, _, r1, _] = bgra_pixel(&slide, 10, 32);
+        let [b2, _, r2, _] = bgra_pixel(&slide, 54, 32);
+        assert!(r1 >= 250 && b1 <= 2, "slide left half red: r={r1} b={b1}");
+        assert!(b2 >= 250 && r2 <= 2, "slide right half blue: r={r2} b={b2}");
+
+        // Swipe Right @ 50%: mitad izquierda azul (entrante), mitad derecha roja (saliente).
+        let (swipe, _) = comp
+            .render_transition(
+                &l_red,
+                Some(&l_blue),
+                &TransitionEffect::Swipe { direction: TransitionDirection::Right, progress: 0.5 },
+                Target::Preview(64, 64),
+                None,
+            )
+            .expect("swipe");
+        let [b1, _, r1, _] = bgra_pixel(&swipe, 10, 32);
+        let [b2, _, r2, _] = bgra_pixel(&swipe, 54, 32);
+        assert!(b1 >= 250 && r1 <= 2, "swipe left half blue: r={r1} b={b1}");
+        assert!(r2 >= 250 && b2 <= 2, "swipe right half red: r={r2} b={b2}");
+
+        // LumaWipe @ 50% (gradiente diagonal): esquina sup-izq azul, esquina inf-der roja.
+        let (luma, _) = comp
+            .render_transition(
+                &l_red,
+                Some(&l_blue),
+                &TransitionEffect::LumaWipe { progress: 0.5, softness: 0.1, mask: None },
+                Target::Preview(64, 64),
+                None,
+            )
+            .expect("luma wipe");
+        let [b1, _, r1, _] = bgra_pixel(&luma, 4, 4);
+        let [b2, _, r2, _] = bgra_pixel(&luma, 60, 60);
+        assert!(b1 >= 240 && r1 <= 15, "luma top-left blue: r={r1} b={b1}");
+        assert!(r2 >= 240 && b2 <= 15, "luma bottom-right red: r={r2} b={b2}");
+
+        // Stinger: antes del punto de corte rojo; después azul.
+        let (st_before, _) = comp
+            .render_transition(
+                &l_red,
+                Some(&l_blue),
+                &TransitionEffect::Stinger { progress: 0.2, cut_point: 0.5 },
+                Target::Preview(64, 64),
+                None,
+            )
+            .expect("stinger before");
+        let (st_after, _) = comp
+            .render_transition(
+                &l_red,
+                Some(&l_blue),
+                &TransitionEffect::Stinger { progress: 0.8, cut_point: 0.5 },
+                Target::Preview(64, 64),
+                None,
+            )
+            .expect("stinger after");
+        assert!(bgra_pixel(&st_before, 32, 32)[2] >= 250);
+        assert!(bgra_pixel(&st_after, 32, 32)[0] >= 250);
     }
 }

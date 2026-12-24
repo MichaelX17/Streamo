@@ -1,14 +1,14 @@
 //! Implementación multiplataforma (Linux / Windows) de captura sobre `platform::capture`.
 
 use super::{
-    CAMERA_IDLE_STOP, DeviceInfo, DisplayInfo, REOPEN_AFTER, STALLED_AFTER, ScreenTarget,
-    ShareableContent, WindowInfo, screen_fps,
+    CAMERA_IDLE_STOP, CAPTURE_PLAYOUT, DeviceInfo, DisplayInfo, REOPEN_AFTER, STALLED_AFTER,
+    ScreenTarget, ShareableContent, WindowInfo, screen_fps,
 };
 use crate::config::VideoSettings;
 use crate::engine::audio::{AudioInput, SAMPLE_RATE};
 use crate::engine::capture::FrameSlot;
 use crate::engine::sys;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use platform::audio::AudioCaptureStream;
 use platform::capture::{CameraStream, ScreenStream, ScreenStreamOptions};
 use std::collections::HashMap;
@@ -22,6 +22,18 @@ pub fn screen_permission() -> bool {
 
 pub fn request_screen_permission() -> bool {
     platform::capture::request_screen_permission()
+}
+
+pub fn uses_portal_window_picker() -> bool {
+    platform::capture::uses_portal_window_picker()
+}
+
+pub fn set_portal_restore_token(is_window: bool, target_id: u32, token: Option<&str>) {
+    platform::capture::set_portal_restore_token(is_window, target_id, token);
+}
+
+pub fn clear_portal_restore_token(is_window: bool, target_id: u32) {
+    platform::capture::clear_portal_restore_token(is_window, target_id);
 }
 
 pub fn list_shareable() -> ShareableContent {
@@ -70,7 +82,7 @@ fn resolve_target(target: &ScreenTarget) -> Option<platform::capture::ScreenTarg
             let ids = platform::display::active_displays();
             let resolved = display
                 .resolve(ids, platform::display::display_uuid)
-                .or_else(|| match display {
+                .or(match display {
                     crate::engine::capture::DisplayRef::Id(id) => Some(*id),
                     crate::engine::capture::DisplayRef::Uuid(_) => None,
                 })?;
@@ -85,14 +97,18 @@ fn push_pcm_to_input(input: &AudioInput, samples: &[f32], channels: usize, sampl
     if channels == 0 || samples.is_empty() || sample_rate == 0 {
         return;
     }
+    // Margen de reproducción compartido (50 ms, igual que `capture_deadline` en macOS):
+    // el mezclador consume `block_time = now - 21,3 ms`; sin este colchón cada bloque de
+    // 1024 muestras drena el anillo por completo y rellena el resto con ceros (chasquidos).
+    let playout_at = at.map(|t| t + CAPTURE_PLAYOUT);
     if sample_rate == SAMPLE_RATE {
-        input.push_interleaved(samples, channels, at);
+        input.push_interleaved(samples, channels, playout_at);
     } else {
         let frames = samples.len() / channels;
         if frames == 0 {
             return;
         }
-        input.push_resampled(frames, sample_rate, at, |i| {
+        input.push_resampled(frames, sample_rate, playout_at, |i| {
             let base = i * channels;
             let l = samples[base];
             let r = if channels >= 2 { samples[base + 1] } else { l };
@@ -103,7 +119,8 @@ fn push_pcm_to_input(input: &AudioInput, samples: &[f32], channels: usize, sampl
 
 pub struct ScreenCapture {
     running: Arc<Mutex<Option<ScreenStream>>>,
-    running_audio: Arc<Mutex<Option<AudioCaptureStream>>>,
+    sysaudio_wake: Arc<(Mutex<bool>, Condvar)>,
+    sysaudio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -116,16 +133,20 @@ impl ScreenCapture {
         active: Option<Arc<AtomicBool>>,
     ) -> Self {
         let running = Arc::new(Mutex::new(None));
-        let running_audio = Arc::new(Mutex::new(None));
+        let sysaudio_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let sysaudio_thread = Mutex::new(None);
         let cancelled = Arc::new(AtomicBool::new(false));
         if matches!(target, ScreenTarget::SystemAudio) {
             let Some(audio_in) = audio else {
-                return Self { running, running_audio, cancelled };
+                return Self { running, sysaudio_wake, sysaudio_thread, cancelled };
             };
-            let (running_audio2, cancelled2) = (running_audio.clone(), cancelled.clone());
+            let (cancelled2, wake2) = (cancelled.clone(), sysaudio_wake.clone());
+            // Un único hilo `"streamo-sysaud"` ejecuta directamente el bucle de captura y
+            // reconexión (sin hilo supervisor redundante ni polling cada 200 ms).
             let spawned = std::thread::Builder::new()
-                .name("streamo-sysaudio-mgr".into())
+                .name("streamo-sysaud".into())
                 .spawn(move || {
+                    platform::process::set_thread_qos(platform::process::ThreadQos::UserInteractive);
                     let mut warned = false;
                     while !cancelled2.load(Ordering::Relaxed) {
                         let audio_cb = audio_in.clone();
@@ -137,46 +158,29 @@ impl ScreenCapture {
                                 }
                                 push_pcm_to_input(&audio_cb, samples, channels, rate, at);
                             });
-                        if let Some(stream) = AudioCaptureStream::start_system_audio(on_audio) {
-                            {
-                                let mut guard = running_audio2.lock();
-                                if cancelled2.load(Ordering::Relaxed) {
-                                    stream.stop();
-                                    return;
-                                }
-                                *guard = Some(stream);
-                            }
+                        let ran = AudioCaptureStream::run_system_audio_blocking(cancelled2.clone(), on_audio);
+                        if cancelled2.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if ran {
                             warned = false;
-                            while !cancelled2.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(200));
-                                let alive = running_audio2
-                                    .lock()
-                                    .as_ref()
-                                    .is_some_and(AudioCaptureStream::is_running);
-                                if !alive {
-                                    log::warn!("Captura de audio del sistema detenida; se reintentará");
-                                    if let Some(s) = running_audio2.lock().take() {
-                                        s.stop();
-                                    }
-                                    break;
-                                }
-                            }
+                            log::warn!("Captura de audio del sistema detenida; se reintentará");
                         } else if !warned {
                             warned = true;
                             log::warn!("No se pudo abrir el audio del sistema; se reintentará");
                         }
-                        for _ in 0..30 {
-                            if cancelled2.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
+                        let (lock, cv) = &*wake2;
+                        let mut stopped = lock.lock();
+                        if !*stopped {
+                            let _ = cv.wait_for(&mut stopped, Duration::from_secs(3));
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                log::error!("No se pudo iniciar el hilo de audio del sistema: {e}");
+            match spawned {
+                Ok(handle) => *sysaudio_thread.lock() = Some(handle),
+                Err(e) => log::error!("No se pudo iniciar el hilo de audio del sistema: {e}"),
             }
-            return Self { running, running_audio, cancelled };
+            return Self { running, sysaudio_wake, sysaudio_thread, cancelled };
         }
         let (running2, cancelled2) = (running.clone(), cancelled.clone());
         let (width, height, fps) = (video.width, video.height, video.fps.max(1));
@@ -200,8 +204,13 @@ impl ScreenCapture {
                         continue;
                     };
                     let cadence = || {
+                        let requested = slot
+                            .as_ref()
+                            .map(|s| s.max_fps.load(Ordering::Relaxed))
+                            .filter(|&f| f > 0)
+                            .map_or(fps, |cap| fps.min(cap));
                         screen_fps(
-                            fps,
+                            requested,
                             active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed)),
                             slot.as_ref().is_some_and(|s| s.standby.load(Ordering::Relaxed)),
                         )
@@ -280,18 +289,23 @@ impl ScreenCapture {
         if let Err(e) = spawned {
             log::error!("No se pudo iniciar el hilo de captura: {e}");
         }
-        Self { running, running_audio, cancelled }
+        Self { running, sysaudio_wake, sysaudio_thread, cancelled }
     }
 }
 
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.sysaudio_wake;
+            *lock.lock() = true;
+            cv.notify_all();
+        }
         if let Some(running) = self.running.lock().take() {
             running.stop();
         }
-        if let Some(audio) = self.running_audio.lock().take() {
-            audio.stop();
+        if let Some(handle) = self.sysaudio_thread.lock().take() {
+            let _ = handle.join();
         }
     }
 }
@@ -309,6 +323,16 @@ pub struct AvCapture {
 
 impl AvCapture {
     pub fn camera(device_id: &str, slot: Arc<FrameSlot>, canvas: (u32, u32), active: Arc<AtomicBool>) -> Self {
+        Self::camera_with_config(device_id, &crate::config::CameraSettings::default(), slot, canvas, active)
+    }
+
+    pub fn camera_with_config(
+        device_id: &str,
+        settings: &crate::config::CameraSettings,
+        slot: Arc<FrameSlot>,
+        canvas: (u32, u32),
+        active: Arc<AtomicBool>,
+    ) -> Self {
         let running = Arc::new(Mutex::new(None));
         let running_audio = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -316,6 +340,7 @@ impl AvCapture {
         let settled = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
         let wanted = Some(device_id.to_string()).filter(|s| !s.is_empty());
+        let plat_cfg = settings.to_platform();
 
         let (running2, cancelled2) = (running.clone(), cancelled.clone());
         let (seen2, settled2, paused2) = (seen.clone(), settled.clone(), paused.clone());
@@ -340,7 +365,10 @@ impl AvCapture {
                 slot_cb.publish(frame);
             });
 
-            let Some(stream) = CameraStream::start(wanted2.as_deref(), canvas.0, canvas.1, on_frame).map(Arc::new) else {
+            let Some(stream) =
+                CameraStream::start_with_config(wanted2.as_deref(), &plat_cfg, canvas.0, canvas.1, on_frame)
+                    .map(Arc::new)
+            else {
                 log::warn!("No se pudo abrir la cámara ({wanted2:?})");
                 settled2.store(sys::now_ns(), Ordering::Relaxed);
                 return;
@@ -491,6 +519,58 @@ impl Drop for AvCapture {
         }
         if let Some(audio) = self.running_audio.lock().take() {
             audio.stop();
+        }
+    }
+}
+
+/// Captura de fuente de audio de escena (PipeWire App/Input/Output, PulseAudio, ALSA, JACK).
+pub struct ExtraAudioCapture {
+    cancelled: Arc<AtomicBool>,
+    stream: Arc<Mutex<Option<platform::audio_sources::ExtraAudioStream>>>,
+}
+
+impl ExtraAudioCapture {
+    pub fn start(
+        backend: platform::audio_sources::AudioSourceBackend,
+        device_id: &str,
+        input: Arc<AudioInput>,
+    ) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stream: Arc<Mutex<Option<platform::audio_sources::ExtraAudioStream>>> = Arc::new(Mutex::new(None));
+        let (cancelled2, stream2) = (cancelled.clone(), stream.clone());
+        let dev = device_id.to_string();
+        platform::process::spawn_detached("streamo-extra-audio", move || {
+            if cancelled2.load(Ordering::Relaxed) {
+                return;
+            }
+            let input_cb = input.clone();
+            let cancelled_cb = cancelled2.clone();
+            let cb: platform::audio_sources::ExtraAudioCallback = Arc::new(move |samples, channels, rate, at| {
+                if cancelled_cb.load(Ordering::Relaxed) {
+                    return;
+                }
+                push_pcm_to_input(&input_cb, samples, channels, rate, at);
+            });
+            if let Some(s) = platform::audio_sources::ExtraAudioStream::start(backend, &dev, cb) {
+                let mut guard = stream2.lock();
+                if cancelled2.load(Ordering::Relaxed) {
+                    s.stop();
+                } else {
+                    *guard = Some(s);
+                }
+            } else {
+                log::warn!("No se pudo iniciar la fuente de audio {backend:?} (`{dev}`)");
+            }
+        });
+        Self { cancelled, stream }
+    }
+}
+
+impl Drop for ExtraAudioCapture {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(s) = self.stream.lock().take() {
+            platform::process::spawn_detached("streamo-extra-audio-stop", move || s.stop());
         }
     }
 }

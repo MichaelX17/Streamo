@@ -689,7 +689,7 @@ impl Importer<'_> {
                         let fit = capture_fit(pixels, self.canvas);
                         let opacity = self.opacity(source);
                         let uuid = (!display.uuid.is_empty()).then(|| display.uuid.clone());
-                        let kind = SourceKind::Display { display_id: display.id, show_cursor, uuid };
+                        let kind = SourceKind::Display { display_id: display.id, show_cursor, uuid, restore_token: None };
                         visual(kind, Some(pixels), (fit, fit), opacity)
                     }
                     1 => {
@@ -697,7 +697,7 @@ impl Importer<'_> {
                         let title = s["window_name"].as_str().unwrap_or("").to_string();
                         self.note(format!("«{name}»: captura de ventana importada; vuelve a elegir la ventana (los ids cambian al reiniciar las apps)"));
                         let opacity = self.opacity(source);
-                        visual(SourceKind::Window { window_id, title }, None, (1.0, 1.0), opacity)
+                        visual(SourceKind::Window { window_id, title, restore_token: None }, None, (1.0, 1.0), opacity)
                     }
                     _ => unsupported("captura de aplicación"),
                 }
@@ -953,10 +953,10 @@ impl Importer<'_> {
                 out.locked = item_value["locked"].as_bool().unwrap_or(false);
                 scene.sources.push(out);
             }
-            if has_mic {
-                if let Some((_, count)) = mic.as_mut() {
-                    *count += 1;
-                }
+            if has_mic
+                && let Some((_, count)) = mic.as_mut()
+            {
+                *count += 1;
             }
             if Some(scene_name) == active {
                 active_id = Some(scene.id);
@@ -1388,6 +1388,7 @@ mod tests {
                 display_id: 7,
                 show_cursor: true,
                 uuid: Some("00D24A4D-6E2A-4563-8F8E-C9F8EE692AA8".into()),
+                restore_token: None,
             }
         );
         assert_eq!(screen.rect(), (0.0, 0.0, 1920.0, 1080.0));

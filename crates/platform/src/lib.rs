@@ -33,6 +33,8 @@ pub use windows::*;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) mod audio_resample;
+pub mod audio_sources;
+pub mod camera_config;
 #[cfg(not(target_os = "macos"))]
 pub(crate) mod ffmpeg_media;
 pub mod frame;
@@ -42,6 +44,8 @@ pub(crate) mod onnx_vision;
 #[cfg(not(target_os = "macos"))]
 pub(crate) mod pixel_convert;
 pub mod raster;
+pub mod speex;
+pub mod vst2;
 pub(crate) mod secrets_common;
 #[cfg(not(target_os = "macos"))]
 pub(crate) mod skia_text;
@@ -70,6 +74,23 @@ pub enum ThermalState {
     Fair,
     Serious,
     Critical,
+}
+
+/// Ámbito de una lectura de uso de GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuUsageScope {
+    /// Uso atribuido sólo a este proceso (p. ej. DRM `fdinfo` en Linux).
+    PerProcess,
+    /// Uso agregado de toda la GPU del sistema (`IOAccelerator` / `sysfs`).
+    #[default]
+    SystemWide,
+}
+
+/// Lectura de uso de GPU (%) junto con el ámbito de medición.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuUsage {
+    pub percent: f32,
+    pub scope: GpuUsageScope,
 }
 
 /// Ejecuta `f` dentro de un `autoreleasepool` en macOS y directamente en otros sistemas.

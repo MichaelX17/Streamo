@@ -59,27 +59,31 @@ fn inside(uv: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
 
 fn sample_filtered(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t));
-    let dst_step = (u.region.zw - u.region.xy) / max(u.quad.xy, vec2<f32>(1.0));
-    let scale = dst_step * size;
-    if (max(scale.x, scale.y) <= 1.25) {
+    // Preview (z == 0) y croma 4:2:0 (z == 2): bilineal hardware (1 fetch vs 16-32).
+    if (u.modes.z != 1) {
         return textureSampleLevel(t, smp, inside(uv, size), 0.0);
     }
-    var off = array<f32, 4>(-1.25, -0.4167, 0.4167, 1.25);
-    var w = array<f32, 4>(-0.0704, 0.5704, 0.5704, -0.0704);
-    var sum = vec4<f32>(0.0);
-    for (var j: i32 = 0; j < 4; j = j + 1) {
-        var row = vec4<f32>(0.0);
-        for (var i: i32 = 0; i < 4; i = i + 1) {
-            let p = inside(uv + vec2<f32>(off[i], off[j]) * dst_step, size);
-            row = row + textureSampleLevel(t, smp, p, 0.0) * w[i];
-        }
-        sum = sum + row * w[j];
+    let dst_step = (u.region.zw - u.region.xy) / max(u.quad.xy, vec2<f32>(1.0));
+    let scale = dst_step * size;
+    // Reducciones suaves (incl. 1440p -> 1080p = 1.33x): bilineal hardware (1 fetch).
+    if (max(scale.x, scale.y) <= 1.5) {
+        return textureSampleLevel(t, smp, inside(uv, size), 0.0);
     }
-    return sum;
+    // Reducciones fuertes (>1.5x, p. ej. 4K -> 1080p o PiP): 2x2 bilineal (4 fetches en lugar de 16).
+    let d = dst_step * 0.375;
+    let s0 = textureSampleLevel(t, smp, inside(uv + vec2<f32>(-d.x, -d.y), size), 0.0);
+    let s1 = textureSampleLevel(t, smp, inside(uv + vec2<f32>( d.x, -d.y), size), 0.0);
+    let s2 = textureSampleLevel(t, smp, inside(uv + vec2<f32>(-d.x,  d.y), size), 0.0);
+    let s3 = textureSampleLevel(t, smp, inside(uv + vec2<f32>( d.x,  d.y), size), 0.0);
+    return (s0 + s1 + s2 + s3) * 0.25;
 }
 
 fn sample_bgra(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     var sum = clamp(sample_filtered(t, uv), vec4<f32>(0.0), vec4<f32>(1.0));
+    // Bit 2 de `u.modes.y`: fuente opaca (`BGRx` de PipeWire) sin bucle alfa en CPU.
+    if ((u.modes.y & 4) != 0) {
+        return vec4<f32>(sum.rgb, 1.0);
+    }
     sum = vec4<f32>(min(sum.rgb, vec3<f32>(sum.a)), sum.a);
     return sum;
 }
@@ -200,11 +204,25 @@ fn layer_fragment(in: VertexOut) -> @location(0) vec4<f32> {
         alpha = opacity;
     }
 
-    // Quitar el fondo: máscara de persona.
-    if (u.fx.y == 1) {
+    // Quitar el fondo: máscara de persona (no se aplica en LumaWipe, donde `person` es el mapa luma).
+    if (u.fx.y == 1 && u.fx.x != 3) {
         let m = matte(in.uv);
         rgb = rgb * m;
         alpha = alpha * m;
+    }
+
+    // Barrido por luminancia (Luma Wipe): usa la textura `person` (R8) o un gradiente diagonal.
+    if (u.fx.x == 3) {
+        let luma_val = select(
+            clamp((in.local.x + in.local.y) * 0.5, 0.0, 1.0),
+            textureSampleLevel(person, smp, in.local, 0.0).r,
+            u.fx.y == 1,
+        );
+        let soft = max(u.shape.y, 0.01);
+        let edge = u.shape.x * (1.0 + soft);
+        let w = 1.0 - smoothstep(edge - soft, edge, luma_val);
+        rgb = rgb * w;
+        alpha = alpha * w;
     }
 
     // Máscara redondeada o circular y borde (antialias de 1 px).

@@ -115,14 +115,14 @@ pub fn run(args: &[String]) -> i32 {
         let display_id = args.iter().position(|a| a == "--display-id").and_then(|i| args.get(i + 1)?.parse().ok())
             .or_else(|| devices::list_shareable().displays.first().map(|d| d.id))
             .unwrap_or_else(devices::main_display_id);
-        let display = SourceKind::Display { display_id, show_cursor: true, uuid: None };
+        let display = SourceKind::Display { display_id, show_cursor: true, uuid: None, restore_token: None };
         let mut src = Source::new("Pantalla", display, canvas);
         (src.x, src.y, src.w, src.h) = (320.0, 180.0, 640.0, 360.0);
         scene.sources.push(src);
         config.audio.system_enabled = true;
     }
     if let Some(id) = args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)) {
-        let window = SourceKind::Window { window_id: id.parse().unwrap_or(0), title: String::new() };
+        let window = SourceKind::Window { window_id: id.parse().unwrap_or(0), title: String::new(), restore_token: None };
         let mut src = Source::new("Ventana", window, canvas);
         (src.x, src.y, src.w, src.h) = (320.0, 240.0, 900.0, 440.0);
         scene.sources.push(src);
@@ -217,7 +217,7 @@ pub fn run(args: &[String]) -> i32 {
         if config.vertical.enabled && args.iter().any(|a| a == "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
 
     let (engine, _preview_rx) = Engine::new(&config);
-    engine.set_transition(config.transition);
+    engine.set_transition(config.transition.clone());
     engine.set_preview_canvases(&[preview_canvas]);
     let size = config.canvas_size(preview_canvas);
     engine.set_preview_size(preview_canvas, size.0, size.1);
@@ -277,11 +277,11 @@ pub fn run(args: &[String]) -> i32 {
         config.destinations.last_mut().unwrap().enabled = false;
         println!("destino tardío: {}", dest.name);
     }
-    if !config.destinations.is_empty() {
-        if let Err(e) = engine.start_stream(&config) {
-            eprintln!("FALLO start_stream: {e:#}");
-            return 1;
-        }
+    if !config.destinations.is_empty()
+        && let Err(e) = engine.start_stream(&config)
+    {
+        eprintln!("FALLO start_stream: {e:#}");
+        return 1;
     }
     let resync = args.iter().any(|a| a == "--resync");
     let transition = args.iter().any(|a| a == "--transition");

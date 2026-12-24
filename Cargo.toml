@@ -13,17 +13,22 @@ bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
+flate2 = "1.1"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
+nnnoiseless = "0.5"
+obs-compat = { package = "streamo-obs-compat", path = "crates/obs-compat" }
 parking_lot = "0.13.0"
 platform = { package = "streamo-platform", path = "crates/platform" }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11"
+tar = "0.4"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
@@ -47,7 +52,7 @@ objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 
 [workspace]
-members = ["crates/platform"]
+members = ["crates/platform", "crates/obs-compat"]
 exclude = ["vendor"]
 
 # Parches locales del renderizador y la interfaz (ver vendor/*/MIDULIVE.md).

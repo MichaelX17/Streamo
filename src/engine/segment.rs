@@ -57,7 +57,7 @@ fn run(input: Arc<FrameSlot>, output: Arc<MaskedSlot>, stop: Arc<AtomicBool>, fa
             continue;
         }
         platform::with_autorelease_pool(|| {
-            let frame_buf: FrameBuffer = frame.clone().into();
+            let frame_buf: FrameBuffer = super::sys::into_frame_buffer(frame.clone());
             let mask = match segmenter.segment(&frame_buf) {
                 Ok(mask) => mask,
                 Err(error) => {
@@ -69,7 +69,7 @@ fn run(input: Arc<FrameSlot>, output: Arc<MaskedSlot>, stop: Arc<AtomicBool>, fa
                 }
             };
             if let Some(mask) = mask.and_then(|mask| matte.update(&mask, &frame_buf)) {
-                output.publish(frame, mask.into());
+                output.publish(frame, super::sys::into_pixel_buffer(mask));
             }
         });
     }
@@ -234,7 +234,7 @@ mod tests {
         let pool = FrameBufferPool::new(640, 360, PixelFormat::Bgra8, FrameColorMatrix::Bt709Video).unwrap();
         let mut frame = pool.next_mut().unwrap();
         frame.lock().unwrap().plane_mut(0).unwrap().data.fill(255);
-        let frame: crate::engine::sys::PixelBuffer = frame.into_shared().into();
+        let frame: crate::engine::sys::PixelBuffer = crate::engine::sys::into_pixel_buffer(frame.into_shared());
         let worker = Segmenter::start(input.clone(), true, Arc::new(AtomicBool::new(true)));
         let wait_for_mask = |previous| {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);

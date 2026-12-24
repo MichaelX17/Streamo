@@ -1,0 +1,23 @@
+[package]
+name = "streamo-obs-compat"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "streamo-obs-host"
+path = "src/bin/streamo-obs-host.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+log = "0.4.35"
+parking_lot = "0.13.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }

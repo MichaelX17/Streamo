@@ -84,12 +84,31 @@ impl Bitmap {
         Some(Self { width, height, data })
     }
 
+    /// Rasteriza una `CGImage` a BGRA premultiplicado en sRGB.
+    pub fn from_image(image: &CGImage) -> Option<Self> {
+        let width = CGImage::width(Some(image));
+        let height = CGImage::height(Some(image));
+        Self::draw(width, height, |ctx| {
+            let rect = CGRect::new(
+                objc2_core_foundation::CGPoint::new(0.0, 0.0),
+                objc2_core_foundation::CGSize::new(width as f64, height as f64),
+            );
+            CGContext::set_blend_mode(Some(ctx), objc2_core_graphics::CGBlendMode::Copy);
+            CGContext::draw_image(Some(ctx), rect, Some(image));
+        })
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Devuelve el buffer BGRA contiguo consumiendo el bitmap.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
     }
 
     /// Los píxeles de la fila `y`, contando desde arriba.

@@ -287,7 +287,7 @@ fn open_page(source: &BrowserSource, slot: Arc<FrameSlot>, health: PageHealth) -
         };
         failures.store(0, Ordering::Relaxed);
         drawn.fetch_add(1, Ordering::Relaxed);
-        let pixel_buf = PixelBuffer::from(frame);
+        let pixel_buf = super::sys::into_pixel_buffer(frame);
         // Una página quieta da la misma imagen: no se publica y el
         // compositor no recompone ni repinta el preview por ella.
         let mut last_guard = last.lock();

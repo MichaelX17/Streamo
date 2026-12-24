@@ -6,41 +6,101 @@
 
 use crate::frame::cpu::{CpuFrame, CpuFrameMut, CpuFramePool, CpuReadLock, CpuWriteLock};
 use crate::frame::{ColorMatrix, PixelFormat, Plane, PlaneMut};
+use crate::linux::dmabuf::DmaBufHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BackendFrame(CpuFrame);
+pub(crate) enum BackendFrame {
+    Cpu(CpuFrame),
+    DmaBuf(DmaBufHandle),
+}
 
 impl BackendFrame {
+    pub(crate) fn from_dmabuf(handle: DmaBufHandle) -> Self {
+        Self::DmaBuf(handle)
+    }
+
+    pub(crate) fn dmabuf(&self) -> Option<&DmaBufHandle> {
+        match self {
+            Self::DmaBuf(h) => Some(h),
+            Self::Cpu(_) => None,
+        }
+    }
+
     pub(crate) fn width(&self) -> usize {
-        self.0.width()
+        match self {
+            Self::Cpu(f) => f.width(),
+            Self::DmaBuf(h) => h.width(),
+        }
     }
 
     pub(crate) fn height(&self) -> usize {
-        self.0.height()
+        match self {
+            Self::Cpu(f) => f.height(),
+            Self::DmaBuf(h) => h.height(),
+        }
     }
 
     pub(crate) fn pixel_format(&self) -> Option<PixelFormat> {
-        self.0.pixel_format()
+        match self {
+            Self::Cpu(f) => f.pixel_format(),
+            Self::DmaBuf(h) => Some(h.pixel_format()),
+        }
     }
 
     pub(crate) fn is_planar(&self) -> bool {
-        self.0.is_planar()
+        match self {
+            Self::Cpu(f) => f.is_planar(),
+            Self::DmaBuf(h) => h.pixel_format().is_planar(),
+        }
     }
 
     pub(crate) fn color_matrix(&self) -> ColorMatrix {
-        self.0.color_matrix()
+        match self {
+            Self::Cpu(f) => f.color_matrix(),
+            Self::DmaBuf(h) => h.color_matrix(),
+        }
     }
 
     pub(crate) fn is_bt601(&self) -> bool {
-        self.0.is_bt601()
+        match self {
+            Self::Cpu(f) => f.is_bt601(),
+            Self::DmaBuf(h) => h.color_matrix().is_bt601(),
+        }
     }
 
     pub(crate) fn is_p3(&self) -> bool {
-        self.0.is_p3()
+        match self {
+            Self::Cpu(f) => f.is_p3(),
+            Self::DmaBuf(_) => false,
+        }
+    }
+
+    pub(crate) fn is_opaque(&self) -> bool {
+        match self {
+            Self::Cpu(f) => f.is_opaque(),
+            Self::DmaBuf(h) => h.is_opaque(),
+        }
+    }
+
+    pub(crate) fn frame_id(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.frame_id(),
+            Self::DmaBuf(h) => h.frame_id(),
+        }
     }
 
     pub(crate) fn lock_read(&self) -> Option<BackendReadLock<'_>> {
-        self.0.lock_read().map(BackendReadLock)
+        match self {
+            Self::Cpu(f) => f.lock_read().map(BackendReadLock),
+            Self::DmaBuf(h) => h.cpu_fallback()?.lock_read().map(BackendReadLock),
+        }
+    }
+
+    pub(crate) fn into_tight_bgra_vec(self) -> Result<(u32, u32, Vec<u8>), Self> {
+        match self {
+            Self::Cpu(f) => f.into_tight_bgra_vec().map_err(Self::Cpu),
+            other @ Self::DmaBuf(_) => Err(other),
+        }
     }
 }
 
@@ -76,12 +136,16 @@ impl BackendFrameMut {
         self.0.color_matrix()
     }
 
+    pub(crate) fn set_opaque(&mut self, opaque: bool) {
+        self.0.set_opaque(opaque);
+    }
+
     pub(crate) fn lock(&mut self) -> Option<BackendWriteLock<'_>> {
         self.0.lock().map(BackendWriteLock)
     }
 
     pub(crate) fn into_shared(self) -> BackendFrame {
-        BackendFrame(self.0.into_shared())
+        BackendFrame::Cpu(self.0.into_shared())
     }
 }
 
@@ -121,7 +185,7 @@ impl BackendPool {
     }
 
     pub(crate) fn next(&self) -> Option<BackendFrame> {
-        self.0.next().map(BackendFrame)
+        self.0.next().map(BackendFrame::Cpu)
     }
 
     pub(crate) fn next_mut(&self) -> Option<BackendFrameMut> {

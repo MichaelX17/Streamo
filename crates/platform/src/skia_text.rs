@@ -5,9 +5,10 @@
 //! rectángulos redondeados, recortes de avatares/emotes y sombras suaves.
 
 use crate::frame::{ColorMatrix, FrameBuffer, FrameBufferPool, PixelFormat};
-use crate::raster::{FontDesign, FontSpec, Point, Rect};
+use crate::raster::{FontDesign, FontSpec, Point, Rect, RichTextSpec, TextAlign};
 use cosmic_text::{
-    Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight,
+    Align, Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style, SwashCache,
+    SwashContent, Weight, Wrap,
 };
 use std::sync::{Arc, LazyLock, Mutex};
 use tiny_skia::{
@@ -330,6 +331,259 @@ pub fn rasterize_card(card: &CardSpec) -> Option<Bitmap> {
         bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     Bitmap::new(w as usize, h as usize, bgra)
+}
+
+/// Lista las familias tipográficas instaladas en el sistema (ordenadas alfabéticamente).
+pub fn list_system_fonts() -> Vec<String> {
+    let engine = FONT_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut families: Vec<String> = engine
+        .font_system
+        .db()
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .collect();
+    families.sort_unstable();
+    families.dedup();
+    families
+}
+
+/// Rasteriza un texto enriquecido (Text FreeType 2) con selección de fuente, negrita/cursiva,
+/// alineación, ajuste de línea (`word_wrap`), contorno (`outline`) y sombra (`drop_shadow`).
+pub fn rasterize_rich_text(spec: &RichTextSpec) -> Option<Bitmap> {
+    if spec.text.is_empty() {
+        return None;
+    }
+    let mut engine = FONT_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let font_size = spec.size.clamp(8.0, 1000.0);
+    let metrics = line_metrics(font_size as f64);
+    let mut buffer = Buffer::new(&mut engine.font_system, metrics);
+    if spec.word_wrap && spec.wrap_width > 0 {
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        buffer.set_size(Some(spec.wrap_width as f32), None);
+    } else {
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+    }
+
+    let family_name = spec.font_family.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let family = family_name.map_or(Family::SansSerif, Family::Name);
+    let weight = if spec.bold { Weight::BOLD } else { Weight::NORMAL };
+    let style = if spec.italic { Style::Italic } else { Style::Normal };
+    let attrs = Attrs::new().family(family).weight(weight).style(style);
+    let ct_align = match spec.align {
+        TextAlign::Left => Align::Left,
+        TextAlign::Center => Align::Center,
+        TextAlign::Right => Align::Right,
+    };
+    buffer.set_text(&spec.text, &attrs, Shaping::Advanced, Some(ct_align));
+    buffer.shape_until_scroll(&mut engine.font_system, false);
+
+    let (raw_w, raw_h) = measure_buffer_raw(&buffer, metrics.line_height as f64);
+    let text_w = if spec.word_wrap && spec.wrap_width > 0 {
+        (spec.wrap_width as f64).max(raw_w)
+    } else {
+        raw_w.max(font_size as f64 * 0.5)
+    };
+    let text_h = raw_h.max(metrics.line_height as f64);
+
+    let outline_r = if spec.outline { spec.outline_size.clamp(0.0, 24.0).ceil() as i32 } else { 0 };
+    let (sh_x, sh_y) = if spec.drop_shadow {
+        (spec.shadow_offset_x.clamp(-64.0, 64.0).round() as i32, spec.shadow_offset_y.clamp(-64.0, 64.0).round() as i32)
+    } else {
+        (0, 0)
+    };
+
+    let pad_left = outline_r + (-sh_x).max(0) + 2;
+    let pad_right = outline_r + sh_x.max(0) + 2;
+    let pad_top = outline_r + (-sh_y).max(0) + 2;
+    let pad_bottom = outline_r + sh_y.max(0) + 2;
+
+    let w = (text_w.ceil() as i32 + pad_left + pad_right).clamp(1, MAX_DIM as i32) as usize;
+    let h = (text_h.ceil() as i32 + pad_top + pad_bottom).clamp(1, MAX_DIM as i32) as usize;
+
+    // 1. Rasterizamos el texto principal en `fg_pixmap` (RGBA premultiplicado).
+    let mut fg_pixmap = Pixmap::new(w as u32, h as u32)?;
+    let (r, g, b) = (((spec.rgb >> 16) & 0xFF) as u8, ((spec.rgb >> 8) & 0xFF) as u8, (spec.rgb & 0xFF) as u8);
+    let FontEngine { font_system, swash_cache } = &mut *engine;
+    {
+        let pixels = fg_pixmap.pixels_mut();
+        let pw = w as i32;
+        let ph = h as i32;
+        for run in buffer.layout_runs() {
+            let align_dx = if spec.word_wrap && spec.wrap_width > 0 {
+                0.0
+            } else {
+                match spec.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((text_w as f32 - run.line_w) * 0.5).max(0.0),
+                    TextAlign::Right => (text_w as f32 - run.line_w).max(0.0),
+                }
+            };
+            for glyph in run.glyphs.iter() {
+                let physical = glyph.physical((pad_left as f32 + align_dx, pad_top as f32 + run.line_y), 1.0);
+                let Some(image) = swash_cache.get_image_uncached(font_system, physical.cache_key) else {
+                    continue;
+                };
+                let gx = physical.x + image.placement.left;
+                let gy = physical.y - image.placement.top;
+                let gw = image.placement.width as i32;
+                let gh = image.placement.height as i32;
+                if gw <= 0 || gh <= 0 {
+                    continue;
+                }
+                match image.content {
+                    SwashContent::Mask => {
+                        for row in 0..gh {
+                            let dy = gy + row;
+                            if dy < 0 || dy >= ph {
+                                continue;
+                            }
+                            for col in 0..gw {
+                                let dx = gx + col;
+                                if dx < 0 || dx >= pw {
+                                    continue;
+                                }
+                                let a = image.data[(row * gw + col) as usize];
+                                if a == 0 {
+                                    continue;
+                                }
+                                let dst = &mut pixels[(dy * pw + dx) as usize];
+                                *dst = blend_over_straight(*dst, r, g, b, a);
+                            }
+                        }
+                    }
+                    SwashContent::Color => {
+                        for row in 0..gh {
+                            let dy = gy + row;
+                            if dy < 0 || dy >= ph {
+                                continue;
+                            }
+                            for col in 0..gw {
+                                let dx = gx + col;
+                                if dx < 0 || dx >= pw {
+                                    continue;
+                                }
+                                let off = ((row * gw + col) * 4) as usize;
+                                if off + 4 > image.data.len() {
+                                    continue;
+                                }
+                                let a = image.data[off + 3];
+                                if a == 0 {
+                                    continue;
+                                }
+                                let dst = &mut pixels[(dy * pw + dx) as usize];
+                                *dst = blend_over_straight(*dst, image.data[off], image.data[off + 1], image.data[off + 2], a);
+                            }
+                        }
+                    }
+                    SwashContent::SubpixelMask => {
+                        for row in 0..gh {
+                            let dy = gy + row;
+                            if dy < 0 || dy >= ph {
+                                continue;
+                            }
+                            for col in 0..gw {
+                                let dx = gx + col;
+                                if dx < 0 || dx >= pw {
+                                    continue;
+                                }
+                                let off = ((row * gw + col) * 3) as usize;
+                                if off + 3 > image.data.len() {
+                                    continue;
+                                }
+                                let a = ((image.data[off] as u16 + image.data[off + 1] as u16 + image.data[off + 2] as u16)
+                                    / 3) as u8;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let dst = &mut pixels[(dy * pw + dx) as usize];
+                                *dst = blend_over_straight(*dst, r, g, b, a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Componer sombra + contorno + texto principal.
+    let mut out_pixmap = Pixmap::new(w as u32, h as u32)?;
+    let fg_pixels = fg_pixmap.pixels();
+
+    if spec.drop_shadow {
+        let (sr, sg, sb) = (
+            ((spec.shadow_rgb >> 16) & 0xFF) as u8,
+            ((spec.shadow_rgb >> 8) & 0xFF) as u8,
+            (spec.shadow_rgb & 0xFF) as u8,
+        );
+        let out_px = out_pixmap.pixels_mut();
+        for y in 0..h {
+            let sy = y as i32 - sh_y;
+            if sy < 0 || sy >= h as i32 {
+                continue;
+            }
+            for x in 0..w {
+                let sx = x as i32 - sh_x;
+                if sx < 0 || sx >= w as i32 {
+                    continue;
+                }
+                let a = fg_pixels[sy as usize * w + sx as usize].alpha();
+                if a > 0 {
+                    let sa = ((a as u16 * 190) / 255) as u8;
+                    out_px[y * w + x] = blend_over_straight(out_px[y * w + x], sr, sg, sb, sa);
+                }
+            }
+        }
+    }
+
+    if outline_r > 0 {
+        let (or, og, ob) = (
+            ((spec.outline_rgb >> 16) & 0xFF) as u8,
+            ((spec.outline_rgb >> 8) & 0xFF) as u8,
+            (spec.outline_rgb & 0xFF) as u8,
+        );
+        let r2 = outline_r * outline_r;
+        let out_px = out_pixmap.pixels_mut();
+        for y in 0..h {
+            for x in 0..w {
+                let mut max_a = 0u8;
+                let y0 = (y as i32 - outline_r).max(0) as usize;
+                let y1 = (y as i32 + outline_r).min(h as i32 - 1) as usize;
+                let x0 = (x as i32 - outline_r).max(0) as usize;
+                let x1 = (x as i32 + outline_r).min(w as i32 - 1) as usize;
+                for ny in y0..=y1 {
+                    let dy = ny as i32 - y as i32;
+                    for nx in x0..=x1 {
+                        let dx = nx as i32 - x as i32;
+                        if dx * dx + dy * dy <= r2 {
+                            let a = fg_pixels[ny * w + nx].alpha();
+                            if a > max_a {
+                                max_a = a;
+                                if max_a == 255 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if max_a == 255 {
+                        break;
+                    }
+                }
+                if max_a > 0 {
+                    out_px[y * w + x] = blend_over_straight(out_px[y * w + x], or, og, ob, max_a);
+                }
+            }
+        }
+    }
+
+    out_pixmap.draw_pixmap(0, 0, fg_pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+
+    let rgba = out_pixmap.data();
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Bitmap::new(w, h, bgra)
 }
 
 fn paint_foreground(pixmap: &mut Pixmap, card: &CardSpec, card_h: f64) {
@@ -705,5 +959,30 @@ mod tests {
         };
         let bitmap = rasterize_card(&card).expect("emoji bitmap");
         assert!(bitmap.width() > 0 && bitmap.height() > 0);
+    }
+
+    #[test]
+    fn rich_text_with_outline_shadow_and_wrap_rasterizes() {
+        let spec = RichTextSpec {
+            text: "Streamo FreeType 2 rich text test".into(),
+            font_family: None,
+            size: 36.0,
+            rgb: 0xFFFFFF,
+            bold: true,
+            italic: true,
+            align: TextAlign::Center,
+            word_wrap: true,
+            wrap_width: 240,
+            outline: true,
+            outline_size: 3.0,
+            outline_rgb: 0x000000,
+            drop_shadow: true,
+            shadow_offset_x: 4.0,
+            shadow_offset_y: 4.0,
+            shadow_rgb: 0x111111,
+        };
+        let bmp = rasterize_rich_text(&spec).expect("rich text bitmap");
+        assert!(bmp.width() >= 240 && bmp.height() > 36);
+        let _ = list_system_fonts();
     }
 }

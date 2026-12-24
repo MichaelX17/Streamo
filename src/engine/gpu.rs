@@ -4,7 +4,7 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
-pub use platform::metrics::ThermalState as Thermal;
+pub use platform::metrics::{GpuUsage, GpuUsageScope, ThermalState as Thermal};
 use std::time::{Duration, Instant};
 
 /// Estado del compositor GPU.
@@ -36,8 +36,11 @@ pub struct EncoderStatus {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuStats {
     pub renderer: Renderer,
-    /// Uso de la GPU en todo el sistema (%), como el Monitor de Actividad.
+    /// Uso de la GPU (%): por proceso en Linux vía DRM `fdinfo` cuando está
+    /// disponible, o de todo el sistema (`IOAccelerator` / `sysfs`) como respaldo.
     pub utilization: Option<f32>,
+    /// Ámbito de `utilization` (propio de Streamo o de todo el sistema).
+    pub utilization_scope: GpuUsageScope,
     /// Media de los últimos segundos: los avisos no saltan por un pico suelto.
     pub utilization_avg: Option<f32>,
     pub thermal: Thermal,
@@ -49,6 +52,7 @@ pub struct GpuStats {
 pub(crate) struct GpuSampler {
     last: Option<Instant>,
     utilization: Option<f32>,
+    scope: GpuUsageScope,
     avg: Option<f32>,
     thermal: Thermal,
     low_power_mode: bool,
@@ -63,29 +67,51 @@ impl GpuSampler {
                 Renderer::Metal { registry_id, .. } => Some(*registry_id),
                 _ => None,
             };
-            self.utilization = device_utilization(registry_id);
-            self.avg = match (self.avg, self.utilization) {
-                (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
-                (_, u) => u,
-            };
+            let usage = device_usage(registry_id);
+            self.record_usage(usage);
             self.thermal = platform::metrics::thermal_state();
             self.low_power_mode = platform::metrics::low_power_mode();
         }
         GpuStats {
             renderer: renderer.clone(),
             utilization: self.utilization,
+            utilization_scope: self.scope,
             utilization_avg: self.avg,
             thermal: self.thermal,
             low_power_mode: self.low_power_mode,
+        }
+    }
+
+    fn record_usage(&mut self, usage: Option<GpuUsage>) {
+        match usage {
+            Some(GpuUsage { percent, scope }) => {
+                let scope_changed = self.utilization.is_some() && self.scope != scope;
+                self.utilization = Some(percent);
+                self.scope = scope;
+                self.avg = match (self.avg, scope_changed) {
+                    (Some(avg), false) => Some(avg + (percent - avg) * 0.35),
+                    _ => Some(percent),
+                };
+            }
+            None => {
+                self.utilization = None;
+                self.avg = None;
+            }
         }
     }
 }
 
 // ---------- Métricas del sistema ----------
 
-/// Uso de la GPU (%) reportado por el sistema (IOAccelerator en macOS, DRM sysfs en Linux).
+/// Uso de la GPU (%) y ámbito reportado por la plataforma (`IOAccelerator` en macOS,
+/// DRM `fdinfo` por proceso con respaldo `sysfs` en Linux).
+fn device_usage(registry_id: Option<u64>) -> Option<GpuUsage> {
+    platform::metrics::gpu_usage(registry_id)
+}
+
+#[cfg(test)]
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
-    platform::metrics::gpu_utilization(registry_id)
+    device_usage(registry_id).map(|u| u.percent)
 }
 
 // ---------- Diagnóstico ----------
@@ -296,13 +322,21 @@ pub fn diagnose(
         } else {
             String::new()
         };
+        let why = if gpu.utilization_scope == GpuUsageScope::PerProcess {
+            trf!(
+                "Streamo está usando casi toda la GPU: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                "Streamo is using almost the entire GPU: compositing may not make it in time for every frame.{lagged}"
+            )
+        } else {
+            trf!(
+                "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                "The system-wide GPU is busy: compositing may not make it in time for every frame.{lagged}"
+            )
+        };
         out.push(Finding {
             level: Level::Warn,
             title: trf!("GPU casi al límite ({avg:.0} %)", "GPU almost maxed out ({avg:.0}%)"),
-            why: trf!(
-                "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
-                "The system-wide GPU is busy: compositing may not make it in time for every frame.{lagged}"
-            ),
+            why,
             fix: tr(
                 "Cierra apps que usen la GPU (juegos, vídeo en el navegador), quita fuentes de navegador o vídeo que no se vean, o baja los fps o la resolución.",
                 "Close apps that use the GPU (games, video in the browser), remove browser or video sources that are not visible, or lower the fps or resolution.",
@@ -311,7 +345,7 @@ pub fn diagnose(
             action: Some(Fix::OpenVideoSettings),
         });
     }
-    out.sort_by(|a, b| b.level.cmp(&a.level));
+    out.sort_by_key(|f| std::cmp::Reverse(f.level));
     out
 }
 
@@ -397,5 +431,24 @@ mod tests {
         let f = diagnose(&failed, &[], EncoderKind::H264Hardware, 0);
         assert_eq!(f.len(), 1);
         assert!(f[0].why.contains(default_renderer_api()));
+    }
+
+    #[test]
+    fn sampler_resets_ema_when_scope_switches_to_per_process() {
+        let mut sampler = GpuSampler::default();
+        sampler.record_usage(Some(GpuUsage { percent: 80.0, scope: GpuUsageScope::SystemWide }));
+        assert_eq!(sampler.avg, Some(80.0));
+        assert_eq!(sampler.scope, GpuUsageScope::SystemWide);
+
+        // Transitioning from SystemWide fallback to PerProcess fdinfo must reset the EMA
+        // so prior system load does not bleed into Streamo's own GPU usage.
+        sampler.record_usage(Some(GpuUsage { percent: 2.0, scope: GpuUsageScope::PerProcess }));
+        assert_eq!(sampler.scope, GpuUsageScope::PerProcess);
+        assert_eq!(sampler.utilization, Some(2.0));
+        assert_eq!(sampler.avg, Some(2.0));
+
+        // Subsequent PerProcess samples smooth normally with alpha=0.35.
+        sampler.record_usage(Some(GpuUsage { percent: 12.0, scope: GpuUsageScope::PerProcess }));
+        assert!((sampler.avg.unwrap() - 5.5).abs() < 0.01);
     }
 }

@@ -1,9 +1,11 @@
 //! Tipos comunes de captura de vídeo.
 
 use super::sys::PixelBuffer;
-use crate::config::{BrowserSource, SourceKind};
+use crate::config::{
+    BrowserSource, CameraSettings, ObsPluginSourceConfig, SlideShowConfig, Source, SourceKind,
+};
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -41,22 +43,46 @@ pub enum CaptureKey {
     Display { display: DisplayRef, cursor: bool },
     Window(u32),
     Camera(String),
-    /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
+    CameraConfigured(String, CameraSettings),
+    /// Archivo de vídeo o stream de red (las fuentes con la misma ruta comparten reproducción).
     Video(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
     Browser(BrowserSource),
+    /// Presentación de imágenes (cada configuración distinta tiene su reproductor).
+    ImageSlideShow(SlideShowConfig),
+    /// Fuente proporcionada por un plugin OBS en `streamo-obs-host`.
+    ObsPlugin(ObsPluginSourceConfig),
 }
 
 impl CaptureKey {
+    pub fn for_source_full(source: &Source) -> Option<Self> {
+        if let SourceKind::Camera { device_id } = &source.kind
+            && !source.camera_settings.is_default()
+        {
+            return Some(CaptureKey::CameraConfigured(device_id.clone(), source.camera_settings.clone()));
+        }
+        Self::for_source(&source.kind)
+    }
+
     pub fn for_source(kind: &SourceKind) -> Option<Self> {
         match kind {
-            SourceKind::Display { display_id, show_cursor, uuid } => {
+            SourceKind::Display { display_id, show_cursor, uuid, restore_token } => {
+                if let Some(tok) = restore_token.as_deref() {
+                    super::devices::set_portal_restore_token(false, *display_id, Some(tok));
+                }
                 Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
             }
-            SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
+            SourceKind::Window { window_id, restore_token, .. } => {
+                if let Some(tok) = restore_token.as_deref() {
+                    super::devices::set_portal_restore_token(true, *window_id, Some(tok));
+                }
+                Some(CaptureKey::Window(*window_id))
+            }
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
+            SourceKind::ImageSlideShow(slideshow) => Some(CaptureKey::ImageSlideShow(slideshow.clone())),
+            SourceKind::ObsPlugin(obs) => Some(CaptureKey::ObsPlugin(obs.clone())),
             _ => None,
         }
     }
@@ -78,6 +104,8 @@ fn next_stamp() -> u64 {
 pub struct FrameSlot {
     /// Sesión abierta para otra escena. No se cierra al bajar la cadencia.
     pub standby: AtomicBool,
+    /// Tope dinámico de fps pedido por el compositor (0 = usar `video.fps`).
+    pub max_fps: AtomicU32,
     last_standby_ns: AtomicU64,
     pub video_users: AtomicUsize,
     frame: Mutex<Option<(PixelBuffer, u64)>>,
@@ -245,7 +273,7 @@ mod tests {
         let pool = FrameBufferPool::new(16, 16, PixelFormat::Bgra8, FrameColorMatrix::Bt709Video).unwrap();
         let slot = FrameSlot::default();
         let start = Instant::now() + Duration::from_secs(1);
-        let frames = std::array::from_fn::<_, 3, _>(|_| PixelBuffer::from(pool.next().unwrap()));
+        let frames = std::array::from_fn::<_, 3, _>(|_| crate::engine::sys::into_pixel_buffer(pool.next().unwrap()));
         for (i, frame) in frames.iter().enumerate() {
             slot.schedule(start + Duration::from_millis(16 * i as u64), frame.clone());
         }

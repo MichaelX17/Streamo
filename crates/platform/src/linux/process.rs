@@ -46,10 +46,28 @@ pub fn set_thread_qos(qos: ThreadQos) -> bool {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 }
 }
 
-/// Memoria física residente (`VmRSS` de `/proc/self/status`), en bytes.
+/// Memoria física proporcional del proceso (`Pss` de `/proc/self/smaps_rollup`),
+/// en bytes, con respaldo a `VmRSS` de `/proc/self/status` si `smaps_rollup` no
+/// está disponible. Evita contar varias veces bibliotecas compartidas (`libvulkan`,
+/// GTK, Wayland, etc.) y se aproxima al «Memory» / `ri_phys_footprint` de macOS.
 pub fn phys_footprint() -> Option<u64> {
+    if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup")
+        && let Some(pss) = parse_proc_kb(&rollup, "Pss:")
+    {
+        return Some(pss);
+    }
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     parse_proc_kb(&status, "VmRSS:")
+}
+
+#[cfg(test)]
+fn parse_phys_footprint_sources(smaps_rollup: Option<&str>, status: Option<&str>) -> Option<u64> {
+    if let Some(rollup) = smaps_rollup
+        && let Some(pss) = parse_proc_kb(rollup, "Pss:")
+    {
+        return Some(pss);
+    }
+    status.and_then(|s| parse_proc_kb(s, "VmRSS:"))
 }
 
 /// Comprueba si el proceso `pid` sigue vivo.
@@ -258,5 +276,33 @@ mod tests {
         let sample = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n";
         assert_eq!(parse_os_release_field(sample, "PRETTY_NAME").as_deref(), Some("Ubuntu 24.04 LTS"));
         assert_eq!(parse_proc_kb("VmRSS:\t   12345 kB\n", "VmRSS:"), Some(12345 * 1024));
+    }
+
+    #[test]
+    fn phys_footprint_prefers_pss_with_vmrss_fallback() {
+        let rollup = "\
+55da1072b000-7ffdbf552000 ---p 00000000 00:00 0 [rollup]
+Rss:              204800 kB
+Pss_Dirty:         30000 kB
+Pss:               81920 kB
+Pss_Anon:          30000 kB
+";
+        let status = "Name:\tstreamo\nVmRSS:\t  204800 kB\n";
+        assert_eq!(
+            parse_phys_footprint_sources(Some(rollup), Some(status)),
+            Some(81920 * 1024),
+            "must prefer Pss: over VmRSS: and ignore Pss_Dirty:"
+        );
+        assert_eq!(
+            parse_phys_footprint_sources(None, Some(status)),
+            Some(204800 * 1024),
+            "must fall back to VmRSS: when smaps_rollup is unavailable"
+        );
+        assert_eq!(
+            parse_phys_footprint_sources(Some("Rss: 204800 kB\n"), Some(status)),
+            Some(204800 * 1024),
+            "must fall back to VmRSS: when smaps_rollup lacks Pss:"
+        );
+        assert_eq!(parse_phys_footprint_sources(None, None), None);
     }
 }

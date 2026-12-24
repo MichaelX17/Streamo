@@ -164,11 +164,13 @@ impl BroadcastOptions {
     }
 }
 
+type TrackedWorker = (std::thread::JoinHandle<()>, bool);
+
 /// Conserva también los hilos de destinos o grabaciones recién detenidos.
 /// Cada uno, con si hay que esperarlo hasta el final (una grabación cerrando
 /// su MP4) o sólo `NETWORK_CLOSE_WAIT` (un destino cerrando su conexión).
 #[derive(Clone, Default)]
-pub struct OutputWorkers(Arc<Mutex<Vec<(std::thread::JoinHandle<()>, bool)>>>);
+pub struct OutputWorkers(Arc<Mutex<Vec<TrackedWorker>>>);
 
 /// Un destino detenido cierra en orden en unos 5 s como mucho (ver
 /// `RtmpClient::close`); uno que aún resolvía el servidor o conectaba puede

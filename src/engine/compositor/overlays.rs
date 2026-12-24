@@ -493,6 +493,7 @@ const HIDDEN_IMAGES_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(PartialEq)]
 enum ImageDetail {
     Static,
+    RichText(u64),
     Countdown { seconds: u64, finished: bool },
     Chat(Arc<ChatHighlight>, f32),
     TwitchAlert(Arc<TwitchAlert>, f32),
@@ -926,6 +927,10 @@ impl Compositor {
         rasterize_card_with_pool(card, &mut self.card_pool)
     }
 
+    fn bitmap_to_pixel_buffer(&mut self, bmp: &Bitmap) -> Option<PixelBuffer> {
+        bmp.to_frame_buffer(&mut self.card_pool)
+    }
+
     pub fn compose_at(
         &mut self,
         scene: &Scene,
@@ -935,6 +940,9 @@ impl Compositor {
         self.seen_loaded_seq = self.cache.borrow().loaded_seq;
         self.chat_rect = None;
         let mut layers = std::mem::take(&mut self.spare_layers);
+        if !scene.visible {
+            return layers;
+        }
         layers.reserve(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
@@ -969,11 +977,83 @@ impl Compositor {
                 SourceKind::Image { path } => {
                     self.file_image(source, path).map(|image| (LayerFrame::Raster(image), None))
                 }
-                SourceKind::Text { text, size, rgb } => self
-                    .cached(source, ImageDetail::Static, |this| {
-                        this.rasterize_card_pooled(&text_card(text, *size, *rgb)?)
-                    })
-                    .map(|image| (LayerFrame::Raster(image), None)),
+                SourceKind::Text { text, size, rgb } => {
+                    let style = &source.text_style;
+                    if style.is_default() {
+                        self.cached(source, ImageDetail::Static, |this| {
+                            this.rasterize_card_pooled(&text_card(text, *size, *rgb)?)
+                        })
+                        .map(|image| (LayerFrame::Raster(image), None))
+                    } else {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        style.font_family.hash(&mut hasher);
+                        style.bold.hash(&mut hasher);
+                        style.italic.hash(&mut hasher);
+                        style.align.hash(&mut hasher);
+                        style.word_wrap.hash(&mut hasher);
+                        style.wrap_width.hash(&mut hasher);
+                        style.outline.hash(&mut hasher);
+                        style.outline_size.to_bits().hash(&mut hasher);
+                        style.outline_rgb.hash(&mut hasher);
+                        style.drop_shadow.hash(&mut hasher);
+                        style.shadow_offset_x.to_bits().hash(&mut hasher);
+                        style.shadow_offset_y.to_bits().hash(&mut hasher);
+                        style.shadow_rgb.hash(&mut hasher);
+                        style.read_from_file.hash(&mut hasher);
+                        style.file_path.hash(&mut hasher);
+                        let file_mtime = if style.read_from_file {
+                            style
+                                .file_path
+                                .as_deref()
+                                .and_then(|p| std::fs::metadata(p).ok())
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        file_mtime.hash(&mut hasher);
+                        let key = hasher.finish();
+                        self.cached(source, ImageDetail::RichText(key), |this| {
+                            let resolved_text = if style.read_from_file {
+                                style
+                                    .file_path
+                                    .as_deref()
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                    .unwrap_or_else(|| text.clone())
+                            } else {
+                                text.clone()
+                            };
+                            let spec = platform::text::RichTextSpec {
+                                text: resolved_text,
+                                font_family: style.font_family.clone(),
+                                size: *size,
+                                rgb: *rgb,
+                                bold: style.bold,
+                                italic: style.italic,
+                                align: match style.align {
+                                    crate::config::TextAlignConfig::Left => platform::text::TextAlign::Left,
+                                    crate::config::TextAlignConfig::Center => platform::text::TextAlign::Center,
+                                    crate::config::TextAlignConfig::Right => platform::text::TextAlign::Right,
+                                },
+                                word_wrap: style.word_wrap,
+                                wrap_width: style.wrap_width,
+                                outline: style.outline,
+                                outline_size: style.outline_size,
+                                outline_rgb: style.outline_rgb,
+                                drop_shadow: style.drop_shadow,
+                                shadow_offset_x: style.shadow_offset_x,
+                                shadow_offset_y: style.shadow_offset_y,
+                                shadow_rgb: style.shadow_rgb,
+                            };
+                            let bmp = platform::text::rasterize_rich_text(&spec)?;
+                            this.bitmap_to_pixel_buffer(&bmp)
+                        })
+                        .map(|image| (LayerFrame::Raster(image), None))
+                    }
+                }
                 SourceKind::Countdown(countdown) => {
                     let detail = ImageDetail::Countdown {
                         seconds: countdown.remaining_secs(now_ms),
@@ -988,11 +1068,14 @@ impl Compositor {
                     self.compose_chat(source, style, &mut layers);
                     continue;
                 }
+                SourceKind::AudioSource(_) | SourceKind::Scene { .. } => continue,
                 SourceKind::Display { .. }
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => {
+                | SourceKind::Browser(_)
+                | SourceKind::ImageSlideShow(_)
+                | SourceKind::ObsPlugin(_) => {
                     frame_for(index).map(|s| (LayerFrame::Live(s.frame, Some(s.stamp)), s.person))
                 }
             };
@@ -1035,6 +1118,7 @@ impl Compositor {
                         shape: Some(shape),
                         shadow: Some((blur, 0.5)),
                         fade: None,
+                        luma_wipe: None,
                     },
                 });
             }
@@ -1047,7 +1131,7 @@ impl Compositor {
                 h,
                 opacity: source.opacity,
                 region,
-                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None, fade: None },
+                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None, fade: None, luma_wipe: None },
             });
         }
         if !self.chat_animating() {
@@ -1087,11 +1171,11 @@ impl Compositor {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &super::TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-        let pending = self.submit_transition(first, second, opacity, target, preview_size)?;
+        let pending = self.submit_transition(first, second, effect, target, preview_size)?;
         self.complete_render(pending)
     }
 
@@ -1099,11 +1183,11 @@ impl Compositor {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &super::TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
-        self.backend.submit_transition(first, second, opacity, target, preview_size)
+        self.backend.submit_transition(first, second, effect, target, preview_size)
     }
 
     pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
@@ -1141,7 +1225,7 @@ mod overlay_tests {
         let Some(lock) = frame.lock_read() else { return false };
         let Some(plane) = lock.plane(0) else { return false };
         let row_bytes = frame.width() * 4;
-        (0..frame.height()).any(|y| plane.row(y, row_bytes).chunks_exact(4).any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)))
+        (0..frame.height()).any(|y| plane.row(y, row_bytes).as_chunks::<4>().0.iter().any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)))
     }
 
     #[test]
@@ -1169,8 +1253,7 @@ mod overlay_tests {
 
     #[test]
     fn countdown_tabular_digits_and_bgra_render() {
-        let mut countdown = Countdown::default();
-        countdown.duration_secs = 65;
+        let mut countdown = Countdown { duration_secs: 65, ..Countdown::default() };
         let (w, h) = countdown_size(&countdown).expect("countdown size");
         assert!(w > 20.0 && h > 10.0);
 

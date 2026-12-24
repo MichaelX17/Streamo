@@ -1,6 +1,6 @@
 //! Métricas de GPU, temperatura y ahorro de energía en Windows.
 
-pub use crate::ThermalState;
+pub use crate::{GpuUsage, GpuUsageScope, ThermalState};
 
 #[repr(C)]
 #[derive(Default)]
@@ -18,9 +18,14 @@ unsafe extern "system" {
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
 }
 
-/// Uso de la GPU (%) en Windows (pendiente de integrar DXGI/PDH).
-pub fn gpu_utilization(_device_id: Option<u64>) -> Option<f32> {
+/// Uso de la GPU (%) con ámbito en Windows (pendiente de integrar DXGI/PDH).
+pub fn gpu_usage(_device_id: Option<u64>) -> Option<GpuUsage> {
     None
+}
+
+/// Uso de la GPU (%) en Windows (pendiente de integrar DXGI/PDH).
+pub fn gpu_utilization(device_id: Option<u64>) -> Option<f32> {
+    gpu_usage(device_id).map(|u| u.percent)
 }
 
 /// Estado térmico en Windows (Windows no expone un nivel unificado como macOS).

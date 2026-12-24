@@ -524,7 +524,7 @@ mod tests {
 
     fn test_nv12_frame(w: u32, h: u32) -> PixelBuffer {
         let pool = FrameBufferPool::new(w, h, PixelFormat::Nv12, FrameColorMatrix::Bt709Video).unwrap();
-        pool.next().unwrap().into()
+        crate::engine::sys::into_pixel_buffer(pool.next().unwrap())
     }
 
     #[test]

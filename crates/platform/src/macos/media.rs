@@ -15,6 +15,31 @@ fn sample_pts(sample: &CMSampleBuffer) -> Duration {
     Duration::from_secs_f64(if valid { secs } else { 0.0 })
 }
 
+/// Devuelve `true` si `path` es una URL de stream de red.
+pub fn is_network_url(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtsps://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("srt://")
+}
+
+/// Opciones de lectura de `MediaReader`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaReaderOptions {
+    pub speed_percent: u32,
+    pub hw_decode: bool,
+}
+
+impl Default for MediaReaderOptions {
+    fn default() -> Self {
+        Self { speed_percent: 100, hw_decode: false }
+    }
+}
+
 /// Archivo audiovisual abierto con `AVURLAsset`.
 pub struct MediaAsset(Asset);
 
@@ -47,6 +72,17 @@ impl MediaAsset {
 
     pub fn reader(&self, start: Duration, with_video: bool, audio_rate: u32, channels: u32) -> Result<MediaReader, String> {
         self.0.reader(start, with_video, audio_rate, channels).map(MediaReader)
+    }
+
+    pub fn reader_with_options(
+        &self,
+        start: Duration,
+        with_video: bool,
+        audio_rate: u32,
+        channels: u32,
+        _opts: MediaReaderOptions,
+    ) -> Result<MediaReader, String> {
+        self.reader(start, with_video, audio_rate, channels)
     }
 }
 

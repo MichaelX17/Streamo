@@ -619,8 +619,10 @@ pub(super) mod tests {
                         }
                         _ => {}
                     }
-                } else if matches!(msg.type_id, 8 | 9 | 18) {
-                    if tx.send(msg).is_err() || cut.is_some_and(|c| c.try_recv().is_ok()) { return; }
+                } else if matches!(msg.type_id, 8 | 9 | 18)
+                    && (tx.send(msg).is_err() || cut.is_some_and(|c| c.try_recv().is_ok()))
+                {
+                    return;
                 }
             }
         }

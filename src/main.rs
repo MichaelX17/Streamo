@@ -11,6 +11,8 @@ mod config;
 mod engine;
 mod logging;
 mod obs_import;
+mod plugins;
+mod profiles;
 mod selftest;
 mod twitch;
 mod update;
@@ -18,6 +20,11 @@ mod youtube;
 mod ui;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--obs-host") {
+        obs_compat::run_host_cli(&args);
+        return;
+    }
     #[cfg(target_os = "macos")]
     ensure_system_malloc();
     logging::init();
@@ -28,7 +35,6 @@ fn main() {
         platform::process::os_version(),
         platform::process::cpu_brand(),
     );
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == update::FINISH_FLAG) {
         let code = update::finish(&args);
         logging::flush();

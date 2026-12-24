@@ -1,7 +1,8 @@
 //! Captura de micrófono y audio del sistema (loopback) en Linux vía PipeWire/PulseAudio.
 //!
-//! Carga dinámicamente `libpulse.so.0` y `libpulse-simple.so.0` mediante `dlopen`
-//! para evitar dependencias de compilación `bindgen`/`clang` y funcionar de forma
+//! Carga dinámicamente `libpulse.so.0` mediante `dlopen` (sin `libpulse-simple`)
+//! para evitar dependencias de compilación `bindgen`/`clang`, usar callbacks
+//! asíncronos `pa_stream` con reloj monotónico por muestras y funcionar de forma
 //! transparente tanto bajo **PipeWire** (`pipewire-pulse`) como bajo **PulseAudio**.
 
 use crate::linux::capture::Device;
@@ -25,10 +26,15 @@ const PA_SAMPLE_FLOAT32NE: i32 = 5;
 #[cfg(target_endian = "big")]
 const PA_SAMPLE_FLOAT32NE: i32 = 6;
 
-const PA_STREAM_RECORD: i32 = 2;
 const PA_CONTEXT_READY: i32 = 4;
 const PA_CONTEXT_FAILED: i32 = 5;
 const PA_CONTEXT_TERMINATED: i32 = 6;
+const PA_STREAM_READY: i32 = 2;
+const PA_STREAM_FAILED: i32 = 3;
+const PA_STREAM_TERMINATED: i32 = 4;
+const PA_STREAM_INTERPOLATE_TIMING: i32 = 2;
+const PA_STREAM_AUTO_TIMING_UPDATE: i32 = 8;
+const PA_STREAM_ADJUST_LATENCY: i32 = 8192;
 const PA_OPERATION_RUNNING: i32 = 0;
 const PA_INVALID_INDEX: u32 = u32::MAX;
 const PA_CHANNELS_MAX: usize = 32;
@@ -94,14 +100,14 @@ enum PaMainloop {}
 enum PaMainloopApi {}
 enum PaContext {}
 enum PaOperation {}
-enum PaSimple {}
+enum PaStream {}
 
 type PaSourceInfoCb = unsafe extern "C" fn(*mut PaContext, *const PaSourceInfo, c_int, *mut c_void);
 type PaServerInfoCb = unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void);
+type PaStreamRequestCb = unsafe extern "C" fn(*mut PaStream, usize, *mut c_void);
 
 struct PulseApi {
     _lib_pulse: *mut c_void,
-    _lib_simple: *mut c_void,
     mainloop_new: unsafe extern "C" fn() -> *mut PaMainloop,
     mainloop_free: unsafe extern "C" fn(*mut PaMainloop),
     mainloop_get_api: unsafe extern "C" fn(*mut PaMainloop) -> *mut PaMainloopApi,
@@ -117,19 +123,15 @@ struct PulseApi {
     context_get_server_info: unsafe extern "C" fn(*mut PaContext, PaServerInfoCb, *mut c_void) -> *mut PaOperation,
     operation_get_state: unsafe extern "C" fn(*const PaOperation) -> c_int,
     operation_unref: unsafe extern "C" fn(*mut PaOperation),
-    simple_new: unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        c_int,
-        *const c_char,
-        *const c_char,
-        *const PaSampleSpec,
-        *const c_void,
-        *const PaBufferAttr,
-        *mut c_int,
-    ) -> *mut PaSimple,
-    simple_read: unsafe extern "C" fn(*mut PaSimple, *mut c_void, usize, *mut c_int) -> c_int,
-    simple_free: unsafe extern "C" fn(*mut PaSimple),
+    stream_new: unsafe extern "C" fn(*mut PaContext, *const c_char, *const PaSampleSpec, *const c_void) -> *mut PaStream,
+    stream_unref: unsafe extern "C" fn(*mut PaStream),
+    stream_connect_record: unsafe extern "C" fn(*mut PaStream, *const c_char, *const PaBufferAttr, c_int) -> c_int,
+    stream_disconnect: unsafe extern "C" fn(*mut PaStream) -> c_int,
+    stream_get_state: unsafe extern "C" fn(*const PaStream) -> c_int,
+    stream_set_read_callback: unsafe extern "C" fn(*mut PaStream, Option<PaStreamRequestCb>, *mut c_void),
+    stream_peek: unsafe extern "C" fn(*mut PaStream, *mut *const c_void, *mut usize) -> c_int,
+    stream_drop: unsafe extern "C" fn(*mut PaStream) -> c_int,
+    stream_get_latency: unsafe extern "C" fn(*mut PaStream, *mut u64, *mut c_int) -> c_int,
 }
 
 // SAFETY: `PulseApi` sólo almacena punteros a bibliotecas compartidas abiertas con
@@ -162,23 +164,13 @@ fn pulse_api() -> Option<&'static PulseApi> {
             std::ptr::null_mut()
         };
         let lib_pulse = open_first(&[b"libpulse.so.0\0", b"libpulse.so\0"]);
-        let lib_simple = open_first(&[b"libpulse-simple.so.0\0", b"libpulse-simple.so\0"]);
-        if lib_pulse.is_null() || lib_simple.is_null() {
-            if !lib_pulse.is_null() {
-                // SAFETY: handle abierto por `dlopen` en esta función.
-                unsafe { libc::dlclose(lib_pulse) };
-            }
-            if !lib_simple.is_null() {
-                // SAFETY: handle abierto por `dlopen` en esta función.
-                unsafe { libc::dlclose(lib_simple) };
-            }
+        if lib_pulse.is_null() {
             return None;
         }
-        // SAFETY: los nombres de símbolos coinciden con la ABI de `libpulse.so.0` y `libpulse-simple.so.0`.
+        // SAFETY: los nombres de símbolos coinciden con la ABI pública de `libpulse.so.0`.
         unsafe {
             Some(PulseApi {
                 _lib_pulse: lib_pulse,
-                _lib_simple: lib_simple,
                 mainloop_new: load_sym(lib_pulse, b"pa_mainloop_new\0")?,
                 mainloop_free: load_sym(lib_pulse, b"pa_mainloop_free\0")?,
                 mainloop_get_api: load_sym(lib_pulse, b"pa_mainloop_get_api\0")?,
@@ -194,9 +186,15 @@ fn pulse_api() -> Option<&'static PulseApi> {
                 context_get_server_info: load_sym(lib_pulse, b"pa_context_get_server_info\0")?,
                 operation_get_state: load_sym(lib_pulse, b"pa_operation_get_state\0")?,
                 operation_unref: load_sym(lib_pulse, b"pa_operation_unref\0")?,
-                simple_new: load_sym(lib_simple, b"pa_simple_new\0")?,
-                simple_read: load_sym(lib_simple, b"pa_simple_read\0")?,
-                simple_free: load_sym(lib_simple, b"pa_simple_free\0")?,
+                stream_new: load_sym(lib_pulse, b"pa_stream_new\0")?,
+                stream_unref: load_sym(lib_pulse, b"pa_stream_unref\0")?,
+                stream_connect_record: load_sym(lib_pulse, b"pa_stream_connect_record\0")?,
+                stream_disconnect: load_sym(lib_pulse, b"pa_stream_disconnect\0")?,
+                stream_get_state: load_sym(lib_pulse, b"pa_stream_get_state\0")?,
+                stream_set_read_callback: load_sym(lib_pulse, b"pa_stream_set_read_callback\0")?,
+                stream_peek: load_sym(lib_pulse, b"pa_stream_peek\0")?,
+                stream_drop: load_sym(lib_pulse, b"pa_stream_drop\0")?,
+                stream_get_latency: load_sym(lib_pulse, b"pa_stream_get_latency\0")?,
             })
         }
     })
@@ -420,6 +418,35 @@ pub fn connected_microphone_id(wanted: Option<&str>) -> Option<String> {
     snap.microphones.into_iter().next().map(|d| d.id)
 }
 
+pub fn list_pulse_inputs() -> Vec<Device> {
+    let Some(snap) = query_pulse_snapshot() else {
+        return Vec::new();
+    };
+    let mut mics = snap.microphones;
+    if let Some(def) = &snap.default_source
+        && let Some(pos) = mics.iter().position(|d| &d.id == def)
+    {
+        let first = mics.remove(pos);
+        mics.insert(0, first);
+    }
+    mics
+}
+
+pub fn list_pulse_outputs() -> Vec<Device> {
+    let Some(snap) = query_pulse_snapshot() else {
+        return Vec::new();
+    };
+    let mut mons = snap.monitors;
+    if let Some(sink) = &snap.default_sink {
+        let candidate = format!("{sink}.monitor");
+        if let Some(pos) = mons.iter().position(|d| d.id == candidate) {
+            let first = mons.remove(pos);
+            mons.insert(0, first);
+        }
+    }
+    mons
+}
+
 fn default_monitor_source() -> Option<String> {
     let snap = query_pulse_snapshot()?;
     if let Some(sink) = &snap.default_sink {
@@ -432,6 +459,139 @@ fn default_monitor_source() -> Option<String> {
         }
     }
     snap.monitors.into_iter().next().map(|m| m.id)
+}
+
+/// Reloj monotónico por muestras para la captura asíncrona `pa_stream`.
+///
+/// Evita que el jitter de ráfagas del planificador del SO (20–40 ms) dispare
+/// falsos `DRIFT_SLIP` / `JITTER_TOLERANCE` en `AudioInput::append`, al tiempo
+/// que se reancla automáticamente si el equipo se suspende o PipeWire pausa el flujo.
+pub(crate) struct MonotonicSampleClock {
+    sample_rate: u32,
+    origin: Option<Instant>,
+    samples_delivered: u64,
+}
+
+impl MonotonicSampleClock {
+    /// Desfase máximo contra el reloj del sistema antes de reanclar (p. ej. suspensión).
+    const RESYNC_THRESHOLD: Duration = Duration::from_millis(250);
+
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        Self { sample_rate: sample_rate.max(1), origin: None, samples_delivered: 0 }
+    }
+
+    fn samples_to_duration(&self, samples: u64) -> Duration {
+        Duration::from_nanos((u128::from(samples) * 1_000_000_000 / u128::from(self.sample_rate)) as u64)
+    }
+
+    pub(crate) fn timestamp_for(&mut self, frames: usize, wall_now: Instant, latency: Duration) -> Instant {
+        let captured = wall_now.checked_sub(latency).unwrap_or(wall_now);
+        let origin = *self.origin.get_or_insert(captured);
+        let mut ts = origin + self.samples_to_duration(self.samples_delivered);
+        let drift = if ts >= captured {
+            ts.saturating_duration_since(captured)
+        } else {
+            captured.saturating_duration_since(ts)
+        };
+        if drift > Self::RESYNC_THRESHOLD {
+            self.origin = Some(captured);
+            self.samples_delivered = 0;
+            ts = captured;
+        }
+        self.samples_delivered = self.samples_delivered.saturating_add(frames as u64);
+        ts
+    }
+
+    fn advance_hole(&mut self, frames: usize) {
+        self.samples_delivered = self.samples_delivered.saturating_add(frames as u64);
+    }
+}
+
+struct StreamReadState {
+    api: &'static PulseApi,
+    on_audio: AudioCallback,
+    stop_flag: Arc<AtomicBool>,
+    clock: MonotonicSampleClock,
+    scratch: Vec<f32>,
+    remainder: Vec<u8>,
+}
+
+unsafe extern "C" fn on_stream_read(stream: *mut PaStream, _nbytes: usize, userdata: *mut c_void) {
+    crate::from_system(|| {
+        if stream.is_null() || userdata.is_null() {
+            return;
+        }
+        // SAFETY: `userdata` apunta al `Box<StreamReadState>` vivo mientras `stream` tenga este callback.
+        let state = unsafe { &mut *(userdata.cast::<StreamReadState>()) };
+        let frame_bytes = usize::from(TARGET_CHANNELS) * size_of::<f32>();
+
+        loop {
+            if state.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut data: *const c_void = std::ptr::null();
+            let mut nbytes: usize = 0;
+            // SAFETY: `stream` es válido durante el callback y `data`/`nbytes` son punteros locales.
+            let rc = unsafe { (state.api.stream_peek)(stream, &mut data, &mut nbytes) };
+            if rc < 0 || nbytes == 0 {
+                break;
+            }
+            if data.is_null() {
+                // Hueco reportado por PulseAudio/PipeWire: avanzamos el reloj de muestras.
+                let hole_frames = nbytes / frame_bytes;
+                if hole_frames > 0 {
+                    state.clock.advance_hole(hole_frames);
+                }
+                // SAFETY: `pa_stream_peek` devolvió `nbytes > 0` con `data == NULL`; debe llamarse `drop`.
+                unsafe { (state.api.stream_drop)(stream) };
+                continue;
+            }
+
+            let mut latency_usec: u64 = 0;
+            let mut negative: c_int = 0;
+            // SAFETY: `stream` es válido y los punteros de salida son locales.
+            let lat_rc = unsafe { (state.api.stream_get_latency)(stream, &mut latency_usec, &mut negative) };
+            let latency = if lat_rc == 0 && negative == 0 {
+                // Acotamos la resta de latencia a 20 ms para que `captured + CAPTURE_PLAYOUT` (50 ms)
+                // mantenga siempre al menos 30 ms de colchón por delante del reloj del mezclador.
+                Duration::from_micros(latency_usec.min(20_000))
+            } else {
+                Duration::ZERO
+            };
+
+            // SAFETY: `pa_stream_peek` garantiza `nbytes` legibles en `data` hasta `pa_stream_drop`.
+            let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), nbytes) };
+            let total_bytes = state.remainder.len() + raw.len();
+            let usable_frames = total_bytes / frame_bytes;
+            let usable_bytes = usable_frames * frame_bytes;
+
+            if usable_frames > 0 {
+                let sample_count = usable_frames * usize::from(TARGET_CHANNELS);
+                state.scratch.resize(sample_count, 0.0);
+                let dst_bytes = state.scratch.as_mut_ptr().cast::<u8>();
+                let rem_len = state.remainder.len();
+                let from_raw = usable_bytes - rem_len;
+                // SAFETY: `state.scratch` tiene exactamente `usable_bytes` bytes escribibles;
+                // copiamos los bytes residuales + el prefijo de `raw` para garantizar alineación `f32`.
+                unsafe {
+                    if rem_len > 0 {
+                        std::ptr::copy_nonoverlapping(state.remainder.as_ptr(), dst_bytes, rem_len);
+                    }
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), dst_bytes.add(rem_len), from_raw);
+                }
+                state.remainder.clear();
+                state.remainder.extend_from_slice(&raw[from_raw..]);
+
+                let ts = state.clock.timestamp_for(usable_frames, Instant::now(), latency);
+                (state.on_audio)(&state.scratch, usize::from(TARGET_CHANNELS), TARGET_RATE, Some(ts));
+            } else {
+                state.remainder.extend_from_slice(raw);
+            }
+
+            // SAFETY: libera el fragmento devuelto por `pa_stream_peek`.
+            unsafe { (state.api.stream_drop)(stream) };
+        }
+    });
 }
 
 /// Flujo activo de captura de audio (micrófono o loopback del sistema).
@@ -447,92 +607,287 @@ impl AudioCaptureStream {
     /// Inicia la captura de un micrófono (o el predeterminado si `device_id` es `None`).
     pub fn start_microphone(device_id: Option<&str>, on_audio: AudioCallback) -> Option<Self> {
         let resolved = connected_microphone_id(device_id).or_else(|| device_id.map(str::to_string))?;
-        Self::start_source(resolved, "Microphone", false, on_audio)
+        Self::start_source(resolved, "Microphone", "streamo-mic", false, on_audio)
     }
 
     /// Inicia la captura de audio del sistema (loopback del sink predeterminado).
     pub fn start_system_audio(on_audio: AudioCallback) -> Option<Self> {
         let monitor = default_monitor_source()?;
-        Self::start_source(monitor, "System Audio", true, on_audio)
+        Self::start_source(monitor, "System Audio", "streamo-sysaud", true, on_audio)
+    }
+
+    /// Ejecuta la captura de audio del sistema de forma bloqueante en el hilo llamador hasta
+    /// que `stop_flag` sea `true` o el flujo se desconecte. Evita el hilo supervisor redundante.
+    /// Devuelve `true` si el flujo llegó a abrirse y transmitir.
+    pub fn run_system_audio_blocking(stop_flag: Arc<AtomicBool>, on_audio: AudioCallback) -> bool {
+        let Some(monitor) = default_monitor_source() else {
+            return false;
+        };
+        let running = AtomicBool::new(false);
+        Self::run_source_blocking(&monitor, "System Audio", stop_flag, &running, None, on_audio)
+    }
+
+    /// Inicia una fuente de entrada PulseAudio seleccionable por dispositivo.
+    pub fn start_pulse_input(device_id: &str, on_audio: AudioCallback) -> Option<Self> {
+        let trimmed = device_id.trim();
+        let opt = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default")).then_some(trimmed);
+        Self::start_microphone(opt, on_audio)
+    }
+
+    /// Inicia una fuente de salida (monitor) PulseAudio seleccionable por dispositivo.
+    pub fn start_pulse_output(device_id: &str, on_audio: AudioCallback) -> Option<Self> {
+        let trimmed = device_id.trim();
+        let monitor = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            default_monitor_source()?
+        } else {
+            trimmed.to_string()
+        };
+        Self::start_source(monitor, "PulseAudio Output", "streamo-pa-out", true, on_audio)
+    }
+
+    fn run_source_blocking(
+        source_id: &str,
+        stream_label: &'static str,
+        stop_flag: Arc<AtomicBool>,
+        running: &AtomicBool,
+        ready_tx: Option<mpsc::SyncSender<bool>>,
+        on_audio: AudioCallback,
+    ) -> bool {
+        let Some(api) = pulse_api() else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        };
+        let (Ok(dev_cstr), Ok(label_cstr)) = (CString::new(source_id), CString::new(stream_label)) else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        };
+
+        // SAFETY: `pa_mainloop_new` crea un mainloop dedicado a este hilo.
+        let ml = unsafe { (api.mainloop_new)() };
+        if ml.is_null() {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+        // SAFETY: `ml` es válido.
+        let ml_api = unsafe { (api.mainloop_get_api)(ml) };
+        // SAFETY: `ml_api` y `c"Streamo"` son válidos.
+        let ctx = unsafe { (api.context_new)(ml_api, c"Streamo".as_ptr()) };
+        if ctx.is_null() {
+            // SAFETY: limpieza en ruta de error.
+            unsafe { (api.mainloop_free)(ml) };
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+        // SAFETY: `ctx` es válido.
+        if unsafe { (api.context_connect)(ctx, std::ptr::null(), 0, std::ptr::null()) } < 0 {
+            // SAFETY: limpieza en ruta de error.
+            unsafe {
+                (api.context_unref)(ctx);
+                (api.mainloop_free)(ml);
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut ctx_ready = false;
+        while !stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+            // SAFETY: `ctx` es válido.
+            let st = unsafe { (api.context_get_state)(ctx) };
+            if st == PA_CONTEXT_READY {
+                ctx_ready = true;
+                break;
+            }
+            if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
+                break;
+            }
+            if !pump_mainloop(api, ml, 20_000) {
+                break;
+            }
+        }
+        if !ctx_ready {
+            log::warn!("PulseAudio/PipeWire: contexto no listo para `{source_id}`");
+            // SAFETY: limpieza en ruta de error.
+            unsafe {
+                (api.context_disconnect)(ctx);
+                (api.context_unref)(ctx);
+                (api.mainloop_free)(ml);
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+
+        let ss = PaSampleSpec {
+            format: PA_SAMPLE_FLOAT32NE,
+            rate: TARGET_RATE,
+            channels: TARGET_CHANNELS,
+        };
+        // SAFETY: `ctx`, `label_cstr` y `ss` son válidos.
+        let stream = unsafe { (api.stream_new)(ctx, label_cstr.as_ptr(), &ss, std::ptr::null()) };
+        if stream.is_null() {
+            log::warn!("PulseAudio/PipeWire: pa_stream_new falló para `{source_id}`");
+            // SAFETY: limpieza en ruta de error.
+            unsafe {
+                (api.context_disconnect)(ctx);
+                (api.context_unref)(ctx);
+                (api.mainloop_free)(ml);
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+
+        let mut read_state = Box::new(StreamReadState {
+            api,
+            on_audio,
+            stop_flag: stop_flag.clone(),
+            clock: MonotonicSampleClock::new(TARGET_RATE),
+            scratch: Vec::with_capacity(BLOCK_FRAMES * usize::from(TARGET_CHANNELS) * 2),
+            remainder: Vec::with_capacity(16),
+        });
+        let user = (&mut *read_state as *mut StreamReadState).cast::<c_void>();
+        // SAFETY: `read_state` vive en el heap hasta después de desconectar y liberar `stream`.
+        unsafe { (api.stream_set_read_callback)(stream, Some(on_stream_read), user) };
+
+        let frag_bytes = (BLOCK_FRAMES * usize::from(TARGET_CHANNELS) * size_of::<f32>()) as u32;
+        let attr = PaBufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: frag_bytes,
+        };
+        let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING;
+        // SAFETY: `stream`, `dev_cstr` y `attr` son válidos.
+        let connect_rc = unsafe { (api.stream_connect_record)(stream, dev_cstr.as_ptr(), &attr, flags) };
+        if connect_rc < 0 {
+            log::warn!("PulseAudio/PipeWire: no se pudo conectar `{source_id}` (rc={connect_rc})");
+            // SAFETY: limpieza en ruta de error antes de soltar `read_state`.
+            unsafe {
+                (api.stream_set_read_callback)(stream, None, std::ptr::null_mut());
+                (api.stream_unref)(stream);
+                (api.context_disconnect)(ctx);
+                (api.context_unref)(ctx);
+                (api.mainloop_free)(ml);
+            }
+            drop(read_state);
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+
+        let stream_deadline = Instant::now() + Duration::from_millis(1500);
+        let mut stream_ready = false;
+        while !stop_flag.load(Ordering::Relaxed) && Instant::now() < stream_deadline {
+            // SAFETY: `stream` es válido.
+            let st = unsafe { (api.stream_get_state)(stream) };
+            if st == PA_STREAM_READY {
+                stream_ready = true;
+                break;
+            }
+            if st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED {
+                break;
+            }
+            if !pump_mainloop(api, ml, 20_000) {
+                break;
+            }
+        }
+
+        if !stream_ready {
+            log::warn!("PulseAudio/PipeWire: stream no listo para `{source_id}`");
+            // SAFETY: limpieza en ruta de error antes de soltar `read_state`.
+            unsafe {
+                (api.stream_set_read_callback)(stream, None, std::ptr::null_mut());
+                (api.stream_disconnect)(stream);
+                (api.stream_unref)(stream);
+                (api.context_disconnect)(ctx);
+                (api.context_unref)(ctx);
+                (api.mainloop_free)(ml);
+            }
+            drop(read_state);
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+
+        running.store(true, Ordering::Relaxed);
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(true);
+        }
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            // SAFETY: `ctx` y `stream` son válidos en este hilo.
+            let (ctx_st, st_st) = unsafe { ((api.context_get_state)(ctx), (api.stream_get_state)(stream)) };
+            if ctx_st == PA_CONTEXT_FAILED
+                || ctx_st == PA_CONTEXT_TERMINATED
+                || st_st == PA_STREAM_FAILED
+                || st_st == PA_STREAM_TERMINATED
+            {
+                log::warn!("PulseAudio/PipeWire: stream interrumpido en `{source_id}`");
+                break;
+            }
+            if !pump_mainloop(api, ml, 20_000) {
+                break;
+            }
+        }
+
+        running.store(false, Ordering::Relaxed);
+        // SAFETY: desactivamos callback y liberamos stream/context/mainloop antes de soltar `read_state`.
+        unsafe {
+            (api.stream_set_read_callback)(stream, None, std::ptr::null_mut());
+            (api.stream_disconnect)(stream);
+            (api.stream_unref)(stream);
+            (api.context_disconnect)(ctx);
+            (api.context_unref)(ctx);
+            (api.mainloop_free)(ml);
+        }
+        drop(read_state);
+        true
     }
 
     fn start_source(
         source_id: String,
         stream_label: &'static str,
+        thread_name: &'static str,
         is_monitor: bool,
         on_audio: AudioCallback,
     ) -> Option<Self> {
-        let api = pulse_api()?;
-        let dev_cstr = CString::new(source_id.as_str()).ok()?;
-        let label_cstr = CString::new(stream_label).ok()?;
+        let _ = pulse_api()?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(false));
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         let stop_t = stop_flag.clone();
         let running_t = running.clone();
-        let source_for_log = source_id.clone();
+        let source_for_thread = source_id.clone();
 
         let thread = std::thread::Builder::new()
-            .name(if is_monitor { "streamo-sysaudio".into() } else { "streamo-mic".into() })
+            .name(thread_name.into())
             .spawn(move || {
                 set_thread_qos(ThreadQos::UserInteractive);
-                let ss = PaSampleSpec {
-                    format: PA_SAMPLE_FLOAT32NE,
-                    rate: TARGET_RATE,
-                    channels: TARGET_CHANNELS,
-                };
-                let frag_bytes = (BLOCK_FRAMES * usize::from(TARGET_CHANNELS) * size_of::<f32>()) as u32;
-                let attr = PaBufferAttr {
-                    maxlength: u32::MAX,
-                    tlength: u32::MAX,
-                    prebuf: u32::MAX,
-                    minreq: u32::MAX,
-                    fragsize: frag_bytes,
-                };
-                let mut err: c_int = 0;
-                // SAFETY: todas las cadenas terminan en NUL y `ss`/`attr`/`err` son válidos.
-                let simple = unsafe {
-                    (api.simple_new)(
-                        std::ptr::null(),
-                        c"Streamo".as_ptr(),
-                        PA_STREAM_RECORD,
-                        dev_cstr.as_ptr(),
-                        label_cstr.as_ptr(),
-                        &ss,
-                        std::ptr::null(),
-                        &attr,
-                        &mut err,
-                    )
-                };
-                if simple.is_null() {
-                    log::warn!("PulseAudio/PipeWire: no se pudo abrir `{source_for_log}` (err={err})");
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                running_t.store(true, Ordering::Relaxed);
-                let _ = ready_tx.send(true);
-
-                let mut buf = [0.0f32; BLOCK_FRAMES * TARGET_CHANNELS as usize];
-                let byte_len = size_of_val(&buf);
-                while !stop_t.load(Ordering::Relaxed) {
-                    let mut read_err: c_int = 0;
-                    // SAFETY: `simple` es válido y `buf` tiene exactamente `byte_len` bytes escribibles.
-                    let rc = unsafe { (api.simple_read)(simple, buf.as_mut_ptr().cast(), byte_len, &mut read_err) };
-                    if rc < 0 {
-                        if !stop_t.load(Ordering::Relaxed) {
-                            log::warn!("PulseAudio/PipeWire: lectura interrumpida en `{source_for_log}` (err={read_err})");
-                        }
-                        break;
-                    }
-                    if stop_t.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    on_audio(&buf, usize::from(TARGET_CHANNELS), TARGET_RATE, Some(Instant::now()));
-                }
-                running_t.store(false, Ordering::Relaxed);
-                // SAFETY: `simple` es válido y se libera exactamente una vez al salir del hilo.
-                unsafe { (api.simple_free)(simple) };
+                Self::run_source_blocking(
+                    &source_for_thread,
+                    stream_label,
+                    stop_t,
+                    &running_t,
+                    Some(ready_tx),
+                    on_audio,
+                );
             })
             .ok()?;
 
@@ -610,5 +965,25 @@ mod tests {
             assert!(!mic.name.is_empty());
         }
         let _ = default_microphone();
+    }
+
+    #[test]
+    fn monotonic_sample_clock_absorbs_os_bursts_and_resyncs_after_suspend() {
+        let mut clock = MonotonicSampleClock::new(48_000);
+        let t0 = Instant::now();
+        let latency = Duration::from_millis(10);
+        // 4 bloques de 480 frames (10 ms cada uno) entregados en una sola ráfaga de 0,1 ms.
+        let mut stamps = Vec::new();
+        for i in 0..4u64 {
+            let wall = t0 + Duration::from_micros(i * 30);
+            stamps.push(clock.timestamp_for(480, wall, latency));
+        }
+        for pair in stamps.windows(2) {
+            assert_eq!(pair[1].duration_since(pair[0]), Duration::from_millis(10));
+        }
+        // Un salto de >250 ms (suspensión del sistema) reancla el reloj.
+        let after_suspend = t0 + Duration::from_secs(2);
+        let resynced = clock.timestamp_for(480, after_suspend, latency);
+        assert_eq!(resynced, after_suspend - latency);
     }
 }

@@ -3,6 +3,7 @@
 //! Usa directamente las ioctls estables del kernel Linux (`<linux/videodev2.h>`)
 //! sobre `libc`, evitando dependencias de compilación como `libclang`/`bindgen`.
 
+use crate::camera_config::{CameraCapabilities, CameraConfig, CameraControlRange, CameraPixelFormat};
 use crate::frame::{ColorMatrix, FrameBuffer, FrameBufferPool, PixelFormat};
 use crate::linux::capture::{Device, FrameCallback};
 use std::ffi::CString;
@@ -35,14 +36,127 @@ const V4L2_PIX_FMT_RGB24: u32 = fourcc(b'R', b'G', b'B', b'3');
 const V4L2_PIX_FMT_XBGR32: u32 = fourcc(b'X', b'R', b'2', b'4');
 
 const VIDIOC_QUERYCAP: libc::Ioctl = 0x8068_5600u32 as libc::Ioctl;
+const VIDIOC_ENUM_FMT: libc::Ioctl = 0xC040_5602u32 as libc::Ioctl;
 const VIDIOC_S_FMT: libc::Ioctl = 0xC0D0_5605u32 as libc::Ioctl;
 const VIDIOC_S_PARM: libc::Ioctl = 0xC0CC_5616u32 as libc::Ioctl;
+const VIDIOC_G_CTRL: libc::Ioctl = 0xC008_561Bu32 as libc::Ioctl;
+const VIDIOC_S_CTRL: libc::Ioctl = 0xC008_561Cu32 as libc::Ioctl;
+const VIDIOC_QUERYCTRL: libc::Ioctl = 0xC044_5624u32 as libc::Ioctl;
+const VIDIOC_ENUM_FRAMESIZES: libc::Ioctl = 0xC02C_564Au32 as libc::Ioctl;
+const VIDIOC_ENUM_FRAMEINTERVALS: libc::Ioctl = 0xC034_564Bu32 as libc::Ioctl;
 const VIDIOC_REQBUFS: libc::Ioctl = 0xC014_5608u32 as libc::Ioctl;
 const VIDIOC_QUERYBUF: libc::Ioctl = 0xC058_5609u32 as libc::Ioctl;
 const VIDIOC_QBUF: libc::Ioctl = 0xC058_560Fu32 as libc::Ioctl;
 const VIDIOC_DQBUF: libc::Ioctl = 0xC058_5611u32 as libc::Ioctl;
 const VIDIOC_STREAMON: libc::Ioctl = 0x4004_5612u32 as libc::Ioctl;
 const VIDIOC_STREAMOFF: libc::Ioctl = 0x4004_5613u32 as libc::Ioctl;
+
+const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
+
+pub(crate) const V4L2_CID_BRIGHTNESS: u32 = 0x0098_0900;
+pub(crate) const V4L2_CID_CONTRAST: u32 = 0x0098_0901;
+pub(crate) const V4L2_CID_SATURATION: u32 = 0x0098_0902;
+pub(crate) const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098_090C;
+pub(crate) const V4L2_CID_WHITE_BALANCE_TEMPERATURE: u32 = 0x0098_091A;
+pub(crate) const V4L2_CID_EXPOSURE_AUTO: u32 = 0x009A_0901;
+pub(crate) const V4L2_CID_EXPOSURE_ABSOLUTE: u32 = 0x009A_0902;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FmtDesc {
+    index: u32,
+    type_: u32,
+    flags: u32,
+    description: [u8; 32],
+    pixelformat: u32,
+    mbus_code: u32,
+    reserved: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeDiscrete {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeStepwise {
+    min_width: u32,
+    max_width: u32,
+    step_width: u32,
+    min_height: u32,
+    max_height: u32,
+    step_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V4l2FrmSizeUnion {
+    discrete: V4l2FrmSizeDiscrete,
+    stepwise: V4l2FrmSizeStepwise,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeEnum {
+    index: u32,
+    pixel_format: u32,
+    type_: u32,
+    size: V4l2FrmSizeUnion,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmIvalStepwise {
+    min: V4l2Fract,
+    max: V4l2Fract,
+    step: V4l2Fract,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V4l2FrmIvalUnion {
+    discrete: V4l2Fract,
+    stepwise: V4l2FrmIvalStepwise,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmIvalEnum {
+    index: u32,
+    pixel_format: u32,
+    width: u32,
+    height: u32,
+    type_: u32,
+    ival: V4l2FrmIvalUnion,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2QueryCtrl {
+    id: u32,
+    type_: u32,
+    name: [u8; 32],
+    minimum: i32,
+    maximum: i32,
+    step: i32,
+    default_value: i32,
+    flags: u32,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Control {
+    id: u32,
+    value: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -273,8 +387,9 @@ pub(crate) struct V4l2Camera {
 }
 
 impl V4l2Camera {
-    pub(crate) fn start(
+    pub(crate) fn start_with_config(
         device_id: Option<&str>,
+        config: &CameraConfig,
         target_height: u32,
         target_fps: u32,
         on_frame: FrameCallback,
@@ -288,7 +403,7 @@ impl V4l2Camera {
             return None;
         }
 
-        let (width, height, pixfmt, stride) = match negotiate_format(fd, target_height) {
+        let (width, height, pixfmt, stride) = match negotiate_format(fd, config, target_height) {
             Some(fmt) => fmt,
             None => {
                 // SAFETY: `fd` es un descriptor válido abierto arriba.
@@ -296,7 +411,8 @@ impl V4l2Camera {
                 return None;
             }
         };
-        set_framerate(fd, target_fps.max(1));
+        set_framerate(fd, config.fps.unwrap_or(target_fps).max(1));
+        apply_camera_controls(fd, config);
 
         let buffers = match setup_mmap_buffers(fd, 4) {
             Some(bufs) => bufs,
@@ -323,12 +439,22 @@ impl V4l2Camera {
         let (running2, paused2, cancelled2) = (running.clone(), paused.clone(), cancelled.clone());
         let dev_log = resolved_id.clone();
 
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("streamo-v4l2".into())
             .spawn(move || {
                 capture_loop(fd, buffers, width, height, pixfmt, stride, running2, paused2, cancelled2, on_frame, &dev_log);
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                // SAFETY: El hilo no llegó a arrancar; detenemos el stream y cerramos `fd`.
+                unsafe {
+                    let mut off = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                    libc::ioctl(fd, VIDIOC_STREAMOFF, &mut off);
+                    libc::close(fd);
+                }
+                return None;
+            }
+        };
 
         Some(Self {
             device_id: resolved_id,
@@ -369,18 +495,23 @@ impl Drop for V4l2Camera {
     }
 }
 
-fn negotiate_format(fd: RawFd, target_height: u32) -> Option<(u32, u32, u32, usize)> {
-    let want_h = target_height.clamp(360, 1080);
-    let want_w = (want_h * 16 / 9).clamp(640, 1920);
-    let preferred = [
-        V4L2_PIX_FMT_NV12,
-        V4L2_PIX_FMT_YUYV,
-        V4L2_PIX_FMT_MJPEG,
-        V4L2_PIX_FMT_BGR24,
-        V4L2_PIX_FMT_RGB24,
-        V4L2_PIX_FMT_XBGR32,
-    ];
-    for fourcc in preferred {
+fn negotiate_format(fd: RawFd, config: &CameraConfig, target_height: u32) -> Option<(u32, u32, u32, usize)> {
+    let want_h = config.height.unwrap_or(target_height).clamp(240, 2160);
+    let want_w = config.width.unwrap_or((want_h * 16 / 9).clamp(320, 3840)).clamp(320, 3840);
+    let preferred: Vec<u32> = match config.format {
+        CameraPixelFormat::Mjpeg => vec![V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_NV12],
+        CameraPixelFormat::Yuyv => vec![V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_MJPEG],
+        CameraPixelFormat::Nv12 => vec![V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_MJPEG],
+        CameraPixelFormat::Auto => vec![
+            V4L2_PIX_FMT_NV12,
+            V4L2_PIX_FMT_YUYV,
+            V4L2_PIX_FMT_MJPEG,
+            V4L2_PIX_FMT_BGR24,
+            V4L2_PIX_FMT_RGB24,
+            V4L2_PIX_FMT_XBGR32,
+        ],
+    };
+    for &fourcc in &preferred {
         // SAFETY: `V4l2Format` es un tipo C POD inicializable a cero.
         let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
         fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -408,6 +539,156 @@ fn negotiate_format(fd: RawFd, target_height: u32) -> Option<(u32, u32, u32, usi
         }
     }
     None
+}
+
+fn set_ctrl_fd(fd: RawFd, id: u32, value: i32) -> bool {
+    let mut ctrl = V4l2Control { id, value };
+    // SAFETY: `fd` es un descriptor V4L2 válido y `ctrl` es un `v4l2_control` válido.
+    unsafe { libc::ioctl(fd, VIDIOC_S_CTRL, &mut ctrl) == 0 }
+}
+
+fn apply_camera_controls(fd: RawFd, config: &CameraConfig) {
+    if let Some(v) = config.brightness {
+        let _ = set_ctrl_fd(fd, V4L2_CID_BRIGHTNESS, v);
+    }
+    if let Some(v) = config.contrast {
+        let _ = set_ctrl_fd(fd, V4L2_CID_CONTRAST, v);
+    }
+    if let Some(v) = config.saturation {
+        let _ = set_ctrl_fd(fd, V4L2_CID_SATURATION, v);
+    }
+    if let Some(auto_wb) = config.white_balance_auto {
+        let _ = set_ctrl_fd(fd, V4L2_CID_AUTO_WHITE_BALANCE, i32::from(auto_wb));
+        if !auto_wb && let Some(temp) = config.white_balance_temp {
+            let _ = set_ctrl_fd(fd, V4L2_CID_WHITE_BALANCE_TEMPERATURE, temp);
+        }
+    }
+    if let Some(auto_exp) = config.exposure_auto {
+        // V4L2_EXPOSURE_APERTURE_PRIORITY = 3 (auto), V4L2_EXPOSURE_MANUAL = 1.
+        let _ = set_ctrl_fd(fd, V4L2_CID_EXPOSURE_AUTO, if auto_exp { 3 } else { 1 });
+        if !auto_exp && let Some(exp) = config.exposure_abs {
+            let _ = set_ctrl_fd(fd, V4L2_CID_EXPOSURE_ABSOLUTE, exp);
+        }
+    }
+}
+
+pub(crate) fn set_camera_control(device_id: &str, control_id: u32, value: i32) -> bool {
+    let Some(fd) = open_v4l2_fd(device_id, true) else {
+        return false;
+    };
+    let ok = set_ctrl_fd(fd, control_id, value);
+    // SAFETY: `fd` fue abierto arriba.
+    unsafe { libc::close(fd) };
+    ok
+}
+
+pub(crate) fn query_camera_capabilities(device_id: &str) -> CameraCapabilities {
+    let mut caps = CameraCapabilities::default();
+    let Some(fd) = open_v4l2_fd(device_id, true) else {
+        return caps;
+    };
+
+    let mut fourccs = Vec::new();
+    for idx in 0..32u32 {
+        // SAFETY: `V4l2FmtDesc` es POD C.
+        let mut desc: V4l2FmtDesc = unsafe { std::mem::zeroed() };
+        desc.index = idx;
+        desc.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        // SAFETY: `fd` es un descriptor V4L2 abierto.
+        if unsafe { libc::ioctl(fd, VIDIOC_ENUM_FMT, &mut desc) } != 0 {
+            break;
+        }
+        fourccs.push(desc.pixelformat);
+        let mapped = match desc.pixelformat {
+            V4L2_PIX_FMT_MJPEG => Some(CameraPixelFormat::Mjpeg),
+            V4L2_PIX_FMT_YUYV => Some(CameraPixelFormat::Yuyv),
+            V4L2_PIX_FMT_NV12 => Some(CameraPixelFormat::Nv12),
+            _ => None,
+        };
+        if let Some(fmt) = mapped && !caps.formats.contains(&fmt) {
+            caps.formats.push(fmt);
+        }
+    }
+
+    for &fourcc in &fourccs {
+        for idx in 0..32u32 {
+            // SAFETY: `V4l2FrmSizeEnum` es POD C.
+            let mut fse: V4l2FrmSizeEnum = unsafe { std::mem::zeroed() };
+            fse.index = idx;
+            fse.pixel_format = fourcc;
+            // SAFETY: `fd` es un descriptor V4L2 abierto.
+            if unsafe { libc::ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut fse) } != 0 {
+                break;
+            }
+            if fse.type_ == V4L2_FRMSIZE_TYPE_DISCRETE {
+                // SAFETY: `type_ == V4L2_FRMSIZE_TYPE_DISCRETE` selecciona `discrete`.
+                let d = unsafe { fse.size.discrete };
+                if d.width > 0 && d.height > 0 && !caps.resolutions.contains(&(d.width, d.height)) {
+                    caps.resolutions.push((d.width, d.height));
+                }
+                for fidx in 0..16u32 {
+                    // SAFETY: `V4l2FrmIvalEnum` es POD C.
+                    let mut fie: V4l2FrmIvalEnum = unsafe { std::mem::zeroed() };
+                    fie.index = fidx;
+                    fie.pixel_format = fourcc;
+                    fie.width = d.width;
+                    fie.height = d.height;
+                    // SAFETY: `fd` es un descriptor V4L2 abierto.
+                    if unsafe { libc::ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &mut fie) } != 0 {
+                        break;
+                    }
+                    if fie.type_ == V4L2_FRMIVAL_TYPE_DISCRETE {
+                        // SAFETY: `type_ == V4L2_FRMIVAL_TYPE_DISCRETE` selecciona `discrete`.
+                        let iv = unsafe { fie.ival.discrete };
+                        if iv.numerator > 0 && iv.denominator > 0 {
+                            let fps = (iv.denominator / iv.numerator).clamp(1, 240);
+                            if !caps.framerates.contains(&fps) {
+                                caps.framerates.push(fps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let control_ids = [
+        V4L2_CID_BRIGHTNESS,
+        V4L2_CID_CONTRAST,
+        V4L2_CID_SATURATION,
+        V4L2_CID_AUTO_WHITE_BALANCE,
+        V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+        V4L2_CID_EXPOSURE_AUTO,
+        V4L2_CID_EXPOSURE_ABSOLUTE,
+    ];
+    for cid in control_ids {
+        // SAFETY: `V4l2QueryCtrl` es POD C.
+        let mut q: V4l2QueryCtrl = unsafe { std::mem::zeroed() };
+        q.id = cid;
+        // SAFETY: `fd` es un descriptor V4L2 abierto.
+        if unsafe { libc::ioctl(fd, VIDIOC_QUERYCTRL, &mut q) } == 0
+            && (q.flags & V4L2_CTRL_FLAG_DISABLED) == 0
+        {
+            let mut cur = V4l2Control { id: cid, value: q.default_value };
+            // SAFETY: `fd` es un descriptor V4L2 abierto.
+            let _ = unsafe { libc::ioctl(fd, VIDIOC_G_CTRL, &mut cur) };
+            caps.controls.push(CameraControlRange {
+                id: cid,
+                name: cstr_from_bytes(&q.name),
+                min: q.minimum,
+                max: q.maximum,
+                step: q.step.max(1),
+                default: q.default_value,
+                current: cur.value,
+            });
+        }
+    }
+
+    // SAFETY: cerramos `fd`.
+    unsafe { libc::close(fd) };
+    caps.resolutions.sort_by_key(|a| std::cmp::Reverse(a.0 * a.1));
+    caps.framerates.sort_unstable_by(|a, b| b.cmp(a));
+    caps
 }
 
 fn set_framerate(fd: RawFd, fps: u32) {
@@ -491,6 +772,12 @@ fn capture_loop(
     };
     let Some(pool) = FrameBufferPool::new(width, height, out_fmt, ColorMatrix::Bt601Full) else {
         running.store(false, Ordering::Relaxed);
+        // SAFETY: `fd` pertenece exclusivamente a este hilo; detenemos el stream y liberamos los buffers antes de cerrar.
+        unsafe {
+            let mut off = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            libc::ioctl(fd, VIDIOC_STREAMOFF, &mut off);
+        }
+        drop(buffers);
         // SAFETY: `fd` pertenece exclusivamente a este hilo.
         unsafe { libc::close(fd) };
         return;
@@ -626,5 +913,14 @@ mod tests {
         let frame = decode_v4l2_frame(&pool, &raw, 2, 1, V4L2_PIX_FMT_RGB24, 6).unwrap();
         let guard = frame.lock_read().unwrap();
         assert_eq!(guard.plane(0).unwrap().row(0, 8), &[30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn v4l2_extended_abi_struct_sizes_match_kernel_headers() {
+        assert_eq!(size_of::<V4l2FmtDesc>(), 64);
+        assert_eq!(size_of::<V4l2FrmSizeEnum>(), 44);
+        assert_eq!(size_of::<V4l2FrmIvalEnum>(), 52);
+        assert_eq!(size_of::<V4l2QueryCtrl>(), 68);
+        assert_eq!(size_of::<V4l2Control>(), 8);
     }
 }

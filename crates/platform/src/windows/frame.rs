@@ -40,8 +40,20 @@ impl BackendFrame {
         self.0.is_p3()
     }
 
+    pub(crate) fn is_opaque(&self) -> bool {
+        self.0.is_opaque()
+    }
+
+    pub(crate) fn frame_id(&self) -> u64 {
+        self.0.frame_id()
+    }
+
     pub(crate) fn lock_read(&self) -> Option<BackendReadLock<'_>> {
         self.0.lock_read().map(BackendReadLock)
+    }
+
+    pub(crate) fn into_tight_bgra_vec(self) -> Result<(u32, u32, Vec<u8>), Self> {
+        self.0.into_tight_bgra_vec().map_err(Self)
     }
 }
 
@@ -75,6 +87,10 @@ impl BackendFrameMut {
 
     pub(crate) fn color_matrix(&self) -> ColorMatrix {
         self.0.color_matrix()
+    }
+
+    pub(crate) fn set_opaque(&mut self, opaque: bool) {
+        self.0.set_opaque(opaque);
     }
 
     pub(crate) fn lock(&mut self) -> Option<BackendWriteLock<'_>> {

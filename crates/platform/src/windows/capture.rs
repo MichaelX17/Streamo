@@ -34,6 +34,18 @@ pub fn request_permission(_video: bool, then: impl Fn(bool) + Send + 'static) {
     then(true);
 }
 
+pub fn uses_portal_window_picker() -> bool {
+    false
+}
+
+pub fn get_portal_restore_token(_is_window: bool, _target_id: u32) -> Option<String> {
+    None
+}
+
+pub fn set_portal_restore_token(_is_window: bool, _target_id: u32, _token: Option<&str>) {}
+
+pub fn clear_portal_restore_token(_is_window: bool, _target_id: u32) {}
+
 pub fn screen_permission() -> bool {
     true
 }
@@ -171,6 +183,10 @@ impl ScreenStream {
     pub fn stop(&self) {
         self.0.stop();
     }
+
+    pub fn restore_token(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Flujo activo de cámara web en Windows (Media Foundation).
@@ -184,6 +200,21 @@ impl CameraStream {
         on_frame: FrameCallback,
     ) -> Option<Self> {
         MfCamera::start(device_id, target_height, target_fps, on_frame).map(Self)
+    }
+
+    pub fn start_with_config(
+        device_id: Option<&str>,
+        config: &crate::camera_config::CameraConfig,
+        target_height: u32,
+        target_fps: u32,
+        on_frame: FrameCallback,
+    ) -> Option<Self> {
+        Self::start(
+            device_id,
+            config.height.unwrap_or(target_height),
+            config.fps.unwrap_or(target_fps),
+            on_frame,
+        )
     }
 
     pub fn device_id(&self) -> &str {

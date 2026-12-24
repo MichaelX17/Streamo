@@ -218,6 +218,10 @@ pub struct Limiter {
     index: u64,
     average: Box<[f32]>,
     average_pos: usize,
+    /// True cuando la línea de retardo está a cero y la envolvente ha vuelto a 1.0 (permite omitir bloques mudos).
+    settled: bool,
+    /// Muestras mudas consecutivas con `envelope >= 1.0 - 1e-6` para confirmar drenado total de la ventana.
+    quiet_frames: usize,
 }
 
 const LIMITER_WINDOW: usize = LIMITER_LOOKAHEAD + 1;
@@ -233,6 +237,8 @@ impl Default for Limiter {
             index: 0,
             average: vec![1.0; LIMITER_WINDOW].into_boxed_slice(),
             average_pos: 0,
+            settled: true,
+            quiet_frames: 0,
         }
     }
 }
@@ -246,9 +252,54 @@ impl Limiter {
         self.index = 0;
         self.average.fill(1.0);
         self.average_pos = 0;
+        self.settled = true;
+        self.quiet_frames = 0;
     }
 
+    #[cfg(test)]
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    #[cfg(test)]
     pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+        self.settled = false;
+        self.quiet_frames = 0;
+        self.process_inner(frames);
+    }
+
+    /// Procesa un bloque aprovechando el camino rápido cuando la entrada es silencio exacto
+    /// y la cola de anticipación (`LIMITER_LOOKAHEAD`) + recuperación ya se han asentado.
+    /// Devuelve `false` si se omitió el procesamiento (la salida es garantía de `[0.0, 0.0]`).
+    pub fn process_with_hint(&mut self, frames: &mut [[f32; CHANNELS]], input_silent: bool) -> bool {
+        if input_silent && self.settled {
+            return false;
+        }
+        if !input_silent {
+            self.settled = false;
+            self.quiet_frames = 0;
+        }
+        self.process_inner(frames);
+        if input_silent {
+            // En f32 con `LIMITER_RELEASE_MS = 80 ms` (τ = 3840 muestras), `1.0 + (env - 1.0) * release`
+            // se estanca por redondeo ULP cerca de `1.0 - 1.15e-4`. Por encima de `1.0 - 5e-4` (−0,004 dB)
+            // la envolvente ya está recuperada y basta drenar la ventana de anticipación.
+            if self.envelope >= 1.0 - 5e-4 {
+                self.quiet_frames = self.quiet_frames.saturating_add(frames.len());
+                if self.quiet_frames >= LIMITER_WINDOW {
+                    self.envelope = 1.0;
+                    self.average.fill(1.0);
+                    self.window.clear();
+                    self.settled = true;
+                }
+            } else {
+                self.quiet_frames = 0;
+            }
+        }
+        true
+    }
+
+    fn process_inner(&mut self, frames: &mut [[f32; CHANNELS]]) {
         // La suma se rehace en cada bloque: no acumula errores de redondeo en
         // directos de horas.
         let mut sum: f64 = self.average.iter().map(|&g| f64::from(g)).sum();
@@ -403,5 +454,45 @@ mod tests {
         // Un recorte que cruza dos paquetes cuenta una vez.
         detector.reset();
         assert_eq!(detector.scan(&[[1.0, 0.0]; 2]) + detector.scan(&[[1.0, 0.0]; 2]), 1);
+    }
+
+    #[test]
+    fn limiter_silent_fast_path_preserves_tail_and_matches_full_process() {
+        let mut fast = Limiter::default();
+        let mut full = Limiter::default();
+        assert!(fast.is_settled());
+
+        // Bloque inicial mudo: se omite sin coste.
+        let mut silent0 = vec![[0.0; 2]; 1024];
+        assert!(!fast.process_with_hint(&mut silent0, true));
+        assert!(fast.is_settled());
+
+        // Ráfaga fuerte que comprime la envolvente, seguida de silencio largo y reanudación.
+        let mut blocks: Vec<(Vec<[f32; 2]>, bool)> = Vec::new();
+        for chunk in sine(220.0, 3.0, 4096).chunks(1024) {
+            blocks.push((chunk.to_vec(), false));
+        }
+        for _ in 0..80 {
+            blocks.push((vec![[0.0; 2]; 1024], true));
+        }
+        for chunk in sine(440.0, 0.5, 2048).chunks(1024) {
+            blocks.push((chunk.to_vec(), false));
+        }
+
+        let mut skipped = 0usize;
+        for (block, is_silent) in blocks {
+            let mut a = block.clone();
+            let mut b = block;
+            let ran = fast.process_with_hint(&mut a, is_silent);
+            full.process(&mut b);
+            if !ran {
+                skipped += 1;
+            }
+            for (fa, fb) in a.iter().zip(&b) {
+                assert!((fa[0] - fb[0]).abs() < 2e-4 && (fa[1] - fb[1]).abs() < 2e-4);
+            }
+        }
+        assert!(skipped > 20, "el camino rápido debe omitir los bloques mudos tras asentarse la cola ({skipped})");
+        assert!(!fast.is_settled(), "al reanudar el audio vuelve a estado activo");
     }
 }

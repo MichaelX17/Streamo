@@ -22,9 +22,11 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 tiny-skia = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+ash = "0.38"
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast", "camera"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "cuda"] }
 pollster = "0.4"
+wgpu = "30.0.2"
 x11rb = "0.13"
 
 [target.'cfg(target_os = "windows")'.dependencies]

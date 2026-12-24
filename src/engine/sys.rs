@@ -12,6 +12,21 @@ pub use platform::frame::{
     ColorMatrix as FrameColorMatrix, FrameBuffer, FrameBufferPool, PixelFormat,
 };
 
+/// Convierte un `FrameBuffer` en `PixelBuffer` sin aviso `useless_conversion` en Linux/Windows
+/// (donde ambos son el mismo tipo) preservando la conversión a `cv::PixelBuffer` en macOS.
+#[inline]
+#[allow(clippy::useless_conversion)]
+pub fn into_pixel_buffer(frame: FrameBuffer) -> PixelBuffer {
+    frame.into()
+}
+
+/// Convierte un `PixelBuffer` en `FrameBuffer` sin aviso `useless_conversion` en Linux/Windows.
+#[inline]
+#[allow(clippy::useless_conversion)]
+pub fn into_frame_buffer(frame: PixelBuffer) -> FrameBuffer {
+    frame.into()
+}
+
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
 /// 60 fotogramas duren exactamente un segundo, también tras horas de emisión.
 pub fn video_ticks(at: std::time::Instant, fps: u32) -> (u64, std::time::Instant, std::time::Instant) {
@@ -79,7 +94,7 @@ mod tests {
             let plane = lock.plane_mut(0).unwrap();
             plane.data.fill(10);
         }
-        let dark = PixelBuffer::from(frame.into_shared());
+        let dark = into_pixel_buffer(frame.into_shared());
         assert!(is_black(&dark));
 
         let mut frame = FrameBufferMut::new(96, 54, PixelFormat::Bgra8, FrameColorMatrix::Bt709Video).unwrap();
@@ -94,7 +109,7 @@ mod tests {
             row[6] = 128;
             row[7] = 255;
         }
-        let lit = PixelBuffer::from(frame.into_shared());
+        let lit = into_pixel_buffer(frame.into_shared());
         assert!(!is_black(&lit));
     }
 
@@ -106,7 +121,7 @@ mod tests {
             lock.plane_mut(0).unwrap().data.fill(16);
             lock.plane_mut(1).unwrap().data.fill(128);
         }
-        assert!(is_black(&PixelBuffer::from(frame.into_shared())));
+        assert!(is_black(&into_pixel_buffer(frame.into_shared())));
 
         let mut frame = FrameBufferMut::new(96, 54, PixelFormat::Nv12, FrameColorMatrix::Bt709Video).unwrap();
         {
@@ -115,11 +130,11 @@ mod tests {
             y.data.fill(16);
             y.row_mut(1, 2)[1] = 200;
         }
-        assert!(!is_black(&PixelBuffer::from(frame.into_shared())));
+        assert!(!is_black(&into_pixel_buffer(frame.into_shared())));
 
         let r8 = FrameBufferMut::new(96, 54, PixelFormat::R8, FrameColorMatrix::Bt709Video)
             .unwrap()
             .into_shared();
-        assert!(!is_black(&PixelBuffer::from(r8)));
+        assert!(!is_black(&into_pixel_buffer(r8)));
     }
 }

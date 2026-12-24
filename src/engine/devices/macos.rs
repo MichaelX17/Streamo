@@ -193,6 +193,14 @@ fn with_av_permission(video: bool, then: impl Fn(bool) + Send + 'static) {
     }
 }
 
+pub fn uses_portal_window_picker() -> bool {
+    false
+}
+
+pub fn set_portal_restore_token(_is_window: bool, _target_id: u32, _token: Option<&str>) {}
+
+pub fn clear_portal_restore_token(_is_window: bool, _target_id: u32) {}
+
 pub fn list_shareable() -> ShareableContent {
     let (tx, rx) = crossbeam_channel::bounded(1);
     platform::capture::fetch_shareable(true, move |content| {
@@ -661,8 +669,31 @@ impl AvCapture {
         switch && (self.wanted.is_some() || follow_default)
     }
 
+    pub fn camera_with_config(
+        device_id: &str,
+        _settings: &crate::config::CameraSettings,
+        slot: Arc<FrameSlot>,
+        canvas: (u32, u32),
+        active: Arc<AtomicBool>,
+    ) -> Self {
+        Self::camera(device_id, slot, canvas, active)
+    }
+
     pub fn is_camera(&self) -> bool {
         self.video
+    }
+}
+
+/// Respaldo multiplataforma en macOS para fuentes de audio Linux.
+pub struct ExtraAudioCapture;
+
+impl ExtraAudioCapture {
+    pub fn start(
+        _backend: platform::audio_sources::AudioSourceBackend,
+        _device_id: &str,
+        _input: Arc<AudioInput>,
+    ) -> Self {
+        Self
     }
 }
 

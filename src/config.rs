@@ -472,6 +472,41 @@ pub const VERTICAL_RESOLUTIONS: [(u32, u32, &str); 3] = [
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionDirection {
+    #[default]
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl TransitionDirection {
+    pub const ALL: [TransitionDirection; 4] = [
+        TransitionDirection::Left,
+        TransitionDirection::Right,
+        TransitionDirection::Up,
+        TransitionDirection::Down,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TransitionDirection::Left => tr("Izquierda", "Left"),
+            TransitionDirection::Right => tr("Derecha", "Right"),
+            TransitionDirection::Up => tr("Arriba", "Up"),
+            TransitionDirection::Down => tr("Abajo", "Down"),
+        }
+    }
+}
+
+fn default_luma_softness() -> f32 {
+    0.2
+}
+
+fn default_stinger_point_ms() -> u32 {
+    350
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum TransitionKind {
     /// Cambio instantáneo.
     Cut,
@@ -480,21 +515,73 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Ambas escenas se deslizan en la dirección elegida.
+    Slide {
+        #[serde(default)]
+        direction: TransitionDirection,
+    },
+    /// La escena entrante barre sobre la saliente en la dirección elegida.
+    Swipe {
+        #[serde(default)]
+        direction: TransitionDirection,
+    },
+    /// Transición por mapa de luminancia (imagen opcional o gradiente integrado).
+    LumaWipe {
+        #[serde(default)]
+        mask_path: String,
+        #[serde(default = "default_luma_softness")]
+        softness: f32,
+    },
+    /// Vídeo stinger superpuesto con punto de corte configurable.
+    Stinger {
+        #[serde(default)]
+        video_path: String,
+        #[serde(default = "default_stinger_point_ms")]
+        transition_point_ms: u32,
+    },
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+    pub fn presets() -> Vec<TransitionKind> {
+        vec![
+            TransitionKind::Cut,
+            TransitionKind::Fade,
+            TransitionKind::FadeToBlack,
+            TransitionKind::Slide { direction: TransitionDirection::Left },
+            TransitionKind::Swipe { direction: TransitionDirection::Left },
+            TransitionKind::LumaWipe { mask_path: String::new(), softness: default_luma_softness() },
+            TransitionKind::Stinger { video_path: String::new(), transition_point_ms: default_stinger_point_ms() },
+        ]
+    }
 
-    pub fn label(self) -> &'static str {
+    pub fn same_variant(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    pub fn label(&self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Slide { .. } => tr("Deslizar", "Slide"),
+            TransitionKind::Swipe { .. } => tr("Barrido", "Swipe"),
+            TransitionKind::LumaWipe { .. } => tr("Barrido Luma", "Luma Wipe"),
+            TransitionKind::Stinger { .. } => tr("Stinger", "Stinger"),
         }
+    }
+
+    pub fn has_settings(&self) -> bool {
+        matches!(
+            self,
+            TransitionKind::Slide { .. }
+                | TransitionKind::Swipe { .. }
+                | TransitionKind::LumaWipe { .. }
+                | TransitionKind::Stinger { .. }
+        )
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransitionSettings {
     pub kind: TransitionKind,
@@ -568,6 +655,195 @@ impl Default for OutputSettings {
 
 pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
 
+/// Canal del mezclador al que se aplica un rack de filtros o sidechain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelTarget {
+    Mic,
+    System,
+}
+
+impl AudioChannelTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioChannelTarget::Mic => tr("Micrófono", "Microphone"),
+            AudioChannelTarget::System => tr("Audio del sistema", "System audio"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpanderPreset {
+    #[default]
+    Expander,
+    Gate,
+}
+
+impl ExpanderPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExpanderPreset::Expander => tr("Expansor", "Expander"),
+            ExpanderPreset::Gate => tr("Puerta", "Gate"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AudioFilterKind {
+    Gain {
+        db: f32,
+    },
+    InvertPolarity,
+    ThreeBandEq {
+        low_db: f32,
+        mid_db: f32,
+        high_db: f32,
+    },
+    NoiseGate {
+        close_threshold_db: f32,
+        open_threshold_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+    },
+    Compressor {
+        ratio: f32,
+        threshold_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        output_gain_db: f32,
+        #[serde(default)]
+        sidechain_source: Option<AudioChannelTarget>,
+    },
+    UpwardCompressor {
+        ratio: f32,
+        threshold_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        output_gain_db: f32,
+    },
+    Expander {
+        #[serde(default)]
+        preset: ExpanderPreset,
+        ratio: f32,
+        threshold_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        output_gain_db: f32,
+    },
+    Limiter {
+        threshold_db: f32,
+        release_ms: f32,
+    },
+    NoiseSuppressionRnnoise,
+    NoiseSuppressionSpeex {
+        suppression_db: i32,
+    },
+    Vst2 {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        params: Vec<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_b64: Option<String>,
+    },
+    ObsPlugin {
+        #[serde(default)]
+        obs_id: String,
+        #[serde(default)]
+        plugin_id: String,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        settings_json: String,
+    },
+}
+
+impl AudioFilterKind {
+    pub fn presets() -> Vec<AudioFilterKind> {
+        vec![
+            AudioFilterKind::Gain { db: 0.0 },
+            AudioFilterKind::InvertPolarity,
+            AudioFilterKind::ThreeBandEq { low_db: 0.0, mid_db: 0.0, high_db: 0.0 },
+            AudioFilterKind::NoiseGate {
+                close_threshold_db: -32.0,
+                open_threshold_db: -26.0,
+                attack_ms: 25.0,
+                hold_ms: 200.0,
+                release_ms: 150.0,
+            },
+            AudioFilterKind::Compressor {
+                ratio: 10.0,
+                threshold_db: -18.0,
+                attack_ms: 6.0,
+                release_ms: 60.0,
+                output_gain_db: 0.0,
+                sidechain_source: None,
+            },
+            AudioFilterKind::UpwardCompressor {
+                ratio: 2.0,
+                threshold_db: -35.0,
+                attack_ms: 6.0,
+                release_ms: 60.0,
+                output_gain_db: 0.0,
+            },
+            AudioFilterKind::Expander {
+                preset: ExpanderPreset::Expander,
+                ratio: 2.0,
+                threshold_db: -40.0,
+                attack_ms: 10.0,
+                release_ms: 50.0,
+                output_gain_db: 0.0,
+            },
+            AudioFilterKind::Limiter { threshold_db: -6.0, release_ms: 60.0 },
+            AudioFilterKind::NoiseSuppressionRnnoise,
+            AudioFilterKind::NoiseSuppressionSpeex { suppression_db: -30 },
+            AudioFilterKind::Vst2 { path: String::new(), params: Vec::new(), chunk_b64: None },
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AudioFilterKind::Gain { .. } => tr("Ganancia", "Gain"),
+            AudioFilterKind::InvertPolarity => tr("Invertir polaridad", "Invert Polarity"),
+            AudioFilterKind::ThreeBandEq { .. } => tr("Ecualizador 3 bandas", "3-Band Equalizer"),
+            AudioFilterKind::NoiseGate { .. } => tr("Puerta antirruido", "Noise Gate"),
+            AudioFilterKind::Compressor { .. } => tr("Compresor", "Compressor"),
+            AudioFilterKind::UpwardCompressor { .. } => tr("Compresor ascendente", "Upward Compressor"),
+            AudioFilterKind::Expander { .. } => tr("Expansor", "Expander"),
+            AudioFilterKind::Limiter { .. } => tr("Limitador", "Limiter"),
+            AudioFilterKind::NoiseSuppressionRnnoise => tr("Supresión de ruido (RNNoise)", "Noise Suppression (RNNoise)"),
+            AudioFilterKind::NoiseSuppressionSpeex { .. } => tr("Supresión de ruido (Speex)", "Noise Suppression (Speex)"),
+            AudioFilterKind::Vst2 { .. } => tr("Plug-in VST 2.x", "VST 2.x Plug-in"),
+            AudioFilterKind::ObsPlugin { .. } => tr("Filtro OBS", "OBS Plugin Filter"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioFilterConfig {
+    pub id: u64,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub kind: AudioFilterKind,
+}
+
+impl Default for AudioFilterConfig {
+    fn default() -> Self {
+        Self::new(AudioFilterKind::Gain { db: 0.0 })
+    }
+}
+
+impl AudioFilterConfig {
+    pub fn new(kind: AudioFilterKind) -> Self {
+        Self { id: new_id(), name: kind.label().into(), enabled: true, kind }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -582,6 +858,18 @@ pub struct AudioSettings {
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Volumen general de salida (máster, `0.0..=1.5`, por defecto `1.0`).
+    #[serde(default = "default_master_volume")]
+    pub master_volume: f32,
+    /// Silencio general de salida (máster).
+    #[serde(default)]
+    pub master_muted: bool,
+    /// Rack de filtros de audio del micrófono.
+    #[serde(default)]
+    pub mic_filters: Vec<AudioFilterConfig>,
+    /// Rack de filtros de audio del sistema.
+    #[serde(default)]
+    pub system_filters: Vec<AudioFilterConfig>,
 }
 
 impl Default for AudioSettings {
@@ -597,8 +885,16 @@ impl Default for AudioSettings {
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            master_volume: 1.0,
+            master_muted: false,
+            mic_filters: Vec::new(),
+            system_filters: Vec::new(),
         }
     }
+}
+
+fn default_master_volume() -> f32 {
+    1.0
 }
 
 /// Milisegundos desde la época UNIX (reloj de pared: sobrevive a reinicios de la app).
@@ -866,8 +1162,17 @@ pub enum SourceKind {
         /// se suspende, otro cable): con el UUID se vuelve a encontrar.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
+        /// Token de restauración del Portal XDG ScreenCast en Linux Wayland.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_token: Option<String>,
     },
-    Window { window_id: u32, title: String },
+    Window {
+        window_id: u32,
+        title: String,
+        /// Token de restauración del Portal XDG ScreenCast en Linux Wayland.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_token: Option<String>,
+    },
     Camera { device_id: String },
     Image { path: String },
     /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
@@ -889,6 +1194,377 @@ pub enum SourceKind {
     Browser(BrowserSource),
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
+    /// Fuente de audio dedicada (PipeWire App/Input/Output, PulseAudio Input/Output, ALSA, JACK).
+    AudioSource(AudioSourceConfig),
+    /// Presentación de imágenes (multi-archivo / carpeta, transiciones, bucle, aleatorio).
+    ImageSlideShow(SlideShowConfig),
+    /// Escena anidada (compuesta recursivamente con detección de ciclos).
+    Scene { scene_id: u64 },
+    /// Fuente proporcionada por un plugin nativo de OBS (p. ej. TalkTure).
+    ObsPlugin(ObsPluginSourceConfig),
+}
+
+/// Configuración serializada de una fuente proporcionada por un plugin de OBS.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObsPluginSourceConfig {
+    pub obs_id: String,
+    pub plugin_id: String,
+    pub display_name: String,
+    pub settings_json: String,
+}
+
+impl ObsPluginSourceConfig {
+    pub fn settings_value(&self) -> serde_json::Value {
+        serde_json::from_str(&self.settings_json).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
+    pub fn set_settings_value(&mut self, value: &serde_json::Value) {
+        self.settings_json = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
+    }
+}
+
+/// Filtro de vídeo OBS (`gs_effect`) acoplado a una fuente de escena.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObsVideoFilterConfig {
+    pub id: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub obs_id: String,
+    pub plugin_id: String,
+    pub settings_json: String,
+}
+
+/// Backend de captura de una fuente de audio de escena (Fase 6.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioSourceKind {
+    #[default]
+    PipeWireApp,
+    PipeWireInput,
+    PipeWireOutput,
+    PulseInput,
+    PulseOutput,
+    Alsa,
+    Jack,
+}
+
+impl AudioSourceKind {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 7] = [
+        Self::PipeWireApp,
+        Self::PipeWireInput,
+        Self::PipeWireOutput,
+        Self::PulseInput,
+        Self::PulseOutput,
+        Self::Alsa,
+        Self::Jack,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PipeWireApp => tr("Audio de aplicación (PipeWire)", "Application Audio Capture (PipeWire)"),
+            Self::PipeWireInput => tr("Captura de entrada de audio (PipeWire)", "Audio Input Capture (PipeWire)"),
+            Self::PipeWireOutput => tr("Captura de salida de audio (PipeWire)", "Audio Output Capture (PipeWire)"),
+            Self::PulseInput => tr("Captura de entrada de audio (PulseAudio)", "Audio Input Capture (PulseAudio)"),
+            Self::PulseOutput => tr("Captura de salida de audio (PulseAudio)", "Audio Output Capture (PulseAudio)"),
+            Self::Alsa => tr("Dispositivo de captura de audio (ALSA)", "Audio Capture Device (ALSA)"),
+            Self::Jack => tr("Cliente de entrada JACK", "JACK Input Client"),
+        }
+    }
+
+    pub fn to_platform(self) -> platform::audio_sources::AudioSourceBackend {
+        use platform::audio_sources::AudioSourceBackend as B;
+        match self {
+            Self::PipeWireApp => B::PipeWireApp,
+            Self::PipeWireInput => B::PipeWireInput,
+            Self::PipeWireOutput => B::PipeWireOutput,
+            Self::PulseInput => B::PulseInput,
+            Self::PulseOutput => B::PulseOutput,
+            Self::Alsa => B::Alsa,
+            Self::Jack => B::Jack,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSourceConfig {
+    pub backend: AudioSourceKind,
+    pub device_id: String,
+    pub device_label: String,
+    pub volume: f32,
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<AudioFilterConfig>,
+}
+
+impl Default for AudioSourceConfig {
+    fn default() -> Self {
+        Self {
+            backend: AudioSourceKind::PipeWireApp,
+            device_id: String::new(),
+            device_label: String::new(),
+            volume: 1.0,
+            muted: false,
+            filters: Vec::new(),
+        }
+    }
+}
+
+/// Transición entre diapositivas de una presentación de imágenes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SlideTransition {
+    Cut,
+    #[default]
+    Fade,
+    Slide,
+    Swipe,
+}
+
+impl SlideTransition {
+    pub const ALL: [Self; 4] = [Self::Cut, Self::Fade, Self::Slide, Self::Swipe];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cut => tr("Corte", "Cut"),
+            Self::Fade => tr("Desvanecer", "Fade"),
+            Self::Slide => tr("Deslizar", "Slide"),
+            Self::Swipe => tr("Barrido", "Swipe"),
+        }
+    }
+}
+
+/// Comportamiento de la presentación de imágenes cuando la fuente se oculta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SlideVisibilityBehavior {
+    #[default]
+    StopRestart,
+    PauseUnpause,
+    AlwaysPlay,
+}
+
+impl SlideVisibilityBehavior {
+    pub const ALL: [Self; 3] = [Self::StopRestart, Self::PauseUnpause, Self::AlwaysPlay];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StopRestart => tr("Parar y reiniciar", "Stop when hidden, restart when visible"),
+            Self::PauseUnpause => tr("Pausar y reanudar", "Pause when hidden, unpause when visible"),
+            Self::AlwaysPlay => tr("Reproducir siempre", "Always play even when hidden"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlideShowConfig {
+    /// Rutas de imágenes o carpetas (las carpetas se escanean automáticamente).
+    pub paths: Vec<String>,
+    pub transition: SlideTransition,
+    pub transition_ms: u32,
+    pub slide_duration_ms: u32,
+    pub looping: bool,
+    pub randomize: bool,
+    pub visibility_behavior: SlideVisibilityBehavior,
+}
+
+impl Default for SlideShowConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            transition: SlideTransition::Fade,
+            transition_ms: 700,
+            slide_duration_ms: 8000,
+            looping: true,
+            randomize: false,
+            visibility_behavior: SlideVisibilityBehavior::StopRestart,
+        }
+    }
+}
+
+/// Backend de cámara web (V4L2 nativo o XDG Camera Portal PipeWire BETA).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CameraBackendConfig {
+    #[default]
+    V4l2,
+    PipeWire,
+}
+
+/// Formato de píxel preferido para cámaras V4L2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CameraFormatConfig {
+    #[default]
+    Auto,
+    Mjpeg,
+    Yuyv,
+    Nv12,
+}
+
+impl CameraFormatConfig {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Mjpeg, Self::Yuyv, Self::Nv12];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => tr("Automático", "Auto"),
+            Self::Mjpeg => "MJPEG",
+            Self::Yuyv => "YUYV",
+            Self::Nv12 => "NV12",
+        }
+    }
+}
+
+/// Ajustes opcionales de cámara V4L2 / PipeWire (Fase 6.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    pub backend: CameraBackendConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    pub format: CameraFormatConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_abs: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance_auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance_temp: Option<i32>,
+}
+
+impl CameraSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_platform(&self) -> platform::camera_config::CameraConfig {
+        platform::camera_config::CameraConfig {
+            backend: match self.backend {
+                CameraBackendConfig::V4l2 => platform::camera_config::CameraBackend::V4l2,
+                CameraBackendConfig::PipeWire => platform::camera_config::CameraBackend::PipeWire,
+            },
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            format: match self.format {
+                CameraFormatConfig::Auto => platform::camera_config::CameraPixelFormat::Auto,
+                CameraFormatConfig::Mjpeg => platform::camera_config::CameraPixelFormat::Mjpeg,
+                CameraFormatConfig::Yuyv => platform::camera_config::CameraPixelFormat::Yuyv,
+                CameraFormatConfig::Nv12 => platform::camera_config::CameraPixelFormat::Nv12,
+            },
+            brightness: self.brightness,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            exposure_auto: self.exposure_auto,
+            exposure_abs: self.exposure_abs,
+            white_balance_auto: self.white_balance_auto,
+            white_balance_temp: self.white_balance_temp,
+        }
+    }
+}
+
+/// Opciones avanzadas de Media Source (velocidad, hardware decode, reinicio al activar).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaOptions {
+    pub speed_percent: u32,
+    pub hw_decode: bool,
+    pub restart_on_activate: bool,
+}
+
+impl Default for MediaOptions {
+    fn default() -> Self {
+        Self { speed_percent: 100, hw_decode: false, restart_on_activate: true }
+    }
+}
+
+impl MediaOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Alineación horizontal para Text (FreeType 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextAlignConfig {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlignConfig {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => tr("Izquierda", "Left"),
+            Self::Center => tr("Centro", "Center"),
+            Self::Right => tr("Derecha", "Right"),
+        }
+    }
+}
+
+/// Estilo avanzado para Text (FreeType 2): fuente, archivo vigilado, contorno, sombra, alineación y ajuste.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub align: TextAlignConfig,
+    pub word_wrap: bool,
+    pub wrap_width: u32,
+    pub outline: bool,
+    pub outline_size: f32,
+    pub outline_rgb: u32,
+    pub drop_shadow: bool,
+    pub shadow_offset_x: f32,
+    pub shadow_offset_y: f32,
+    pub shadow_rgb: u32,
+    pub read_from_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            bold: true,
+            italic: false,
+            align: TextAlignConfig::Left,
+            word_wrap: false,
+            wrap_width: 800,
+            outline: false,
+            outline_size: 4.0,
+            outline_rgb: 0x000000,
+            drop_shadow: false,
+            shadow_offset_x: 4.0,
+            shadow_offset_y: 4.0,
+            shadow_rgb: 0x000000,
+            read_from_file: false,
+            file_path: None,
+        }
+    }
+}
+
+impl TextStyle {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1278,6 +1954,11 @@ impl SourceKind {
         matches!(self, SourceKind::TwitchAlerts(_))
     }
 
+    /// Sólo audio (no ocupa rectángulo en el lienzo visual).
+    pub fn is_audio_only(&self) -> bool {
+        matches!(self, SourceKind::AudioSource(_))
+    }
+
     /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
     /// imagen y la cuenta atrás cambia de tamaño según el texto que muestra.
     pub fn supports_crop(&self) -> bool {
@@ -1288,6 +1969,7 @@ impl SourceKind {
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
+                | SourceKind::AudioSource(_)
         )
     }
 
@@ -1301,6 +1983,8 @@ impl SourceKind {
                 | SourceKind::Image { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_)
+                | SourceKind::ImageSlideShow(_)
+                | SourceKind::ObsPlugin(_)
         )
     }
 
@@ -1317,12 +2001,16 @@ impl SourceKind {
             SourceKind::Image { .. } => tr("Imagen", "Image"),
             SourceKind::Video { .. } => tr("Vídeo", "Video"),
             SourceKind::Color { .. } => "Color",
-            SourceKind::Text { .. } => tr("Texto", "Text"),
+            SourceKind::Text { .. } => tr("Texto (FreeType 2)", "Text (FreeType 2)"),
             SourceKind::Countdown(_) => tr("Cuenta atrás", "Countdown"),
             SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
+            SourceKind::AudioSource(a) => a.backend.label(),
+            SourceKind::ImageSlideShow(_) => tr("Presentación de imágenes", "Image Slide Show"),
+            SourceKind::Scene { .. } => tr("Escena", "Scene"),
+            SourceKind::ObsPlugin(_) => tr("Plugin OBS", "OBS Plugin"),
         }
     }
 }
@@ -1348,6 +2036,14 @@ pub struct Source {
     pub vertical: Option<Layout>,
     #[serde(default, skip_serializing_if = "Effects::is_default")]
     pub effects: Effects,
+    #[serde(default, skip_serializing_if = "CameraSettings::is_default")]
+    pub camera_settings: CameraSettings,
+    #[serde(default, skip_serializing_if = "MediaOptions::is_default")]
+    pub media_options: MediaOptions,
+    #[serde(default, skip_serializing_if = "TextStyle::is_default")]
+    pub text_style: TextStyle,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obs_video_filters: Vec<ObsVideoFilterConfig>,
 }
 
 fn one() -> f32 {
@@ -1614,6 +2310,10 @@ impl Source {
             crop: Crop::default(),
             vertical: None,
             effects: Effects::default(),
+            camera_settings: CameraSettings::default(),
+            media_options: MediaOptions::default(),
+            text_style: TextStyle::default(),
+            obs_video_filters: Vec::new(),
         }
     }
 }
@@ -1624,11 +2324,31 @@ pub struct Scene {
     pub name: String,
     /// Orden de pintado: el primero queda al fondo.
     pub sources: Vec<Source>,
+    /// Si es `false`, la escena oculta toda su salida (preview, emisión y grabación).
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// Si es `true`, bloquea añadir, eliminar, reordenar, mover, escalar o recortar fuentes.
+    #[serde(default)]
+    pub locked: bool,
+    /// Color RGB opcional (`0xRRGGBB`) para distinguir visualmente la escena.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Transición específica al entrar en esta escena (sustituye la global si se define).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_override: Option<TransitionSettings>,
 }
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { id: new_id(), name: name.into(), sources: Vec::new() }
+        Self {
+            id: new_id(),
+            name: name.into(),
+            sources: Vec::new(),
+            visible: true,
+            locked: false,
+            color: None,
+            transition_override: None,
+        }
     }
 
     /// Pone la fuente `id` en el sitio de `onto`: delante de ella si venía de
@@ -1652,6 +2372,10 @@ impl Scene {
                 id: self.id,
                 name: self.name.clone(),
                 sources: self.sources.iter().map(|s| s.view(canvas)).collect(),
+                visible: self.visible,
+                locked: self.locked,
+                color: self.color,
+                transition_override: self.transition_override.clone(),
             },
         }
     }
@@ -1689,6 +2413,22 @@ pub struct Config {
     /// nueva, enseña las novedades de las que hay en medio.
     #[serde(default = "version_before_whats_new")]
     pub last_version: String,
+    /// Slug del perfil activo (`profiles/<slug>.json`).
+    #[serde(default = "default_slot_name")]
+    pub active_profile: String,
+    /// Slug de la colección de escenas activa (`collections/<slug>.json`).
+    #[serde(default = "default_slot_name")]
+    pub active_collection: String,
+    /// Nombre visible del perfil activo (cargado desde `profiles/<slug>.json`).
+    #[serde(skip)]
+    pub active_profile_name: String,
+    /// Nombre visible de la colección activa (cargado desde `collections/<slug>.json`).
+    #[serde(skip)]
+    pub active_collection_name: String,
+}
+
+fn default_slot_name() -> String {
+    crate::profiles::DEFAULT_SLOT.into()
 }
 
 /// Un perfil guardado sin `last_version` viene de una versión que todavía no
@@ -1757,8 +2497,63 @@ pub struct TwitchAccount {
     pub refresh_token: String,
 }
 
+fn default_snap_sensitivity() -> f32 {
+    10.0
+}
+
+/// Modo de color base de la interfaz (Obsidian Dark o Alabaster Light).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeModeConfig {
+    #[default]
+    Dark,
+    Light,
+}
+
+fn default_theme_preset() -> String {
+    "obsidian-studio".to_string()
+}
+
+fn default_corner_radius() -> u8 {
+    12
+}
+
+/// Preferencias visuales de la interfaz (Obsidian Studio Telemetry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiAppearanceConfig {
+    pub mode: ThemeModeConfig,
+    #[serde(default = "default_theme_preset")]
+    pub preset: String,
+    /// Color de acento personalizado `[R, G, B]`; `None` usa el del preset activo.
+    #[serde(default)]
+    pub accent_rgb: Option<[u8; 3]>,
+    /// Radio de esquinas de tarjetas (`8..=16` px).
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: u8,
+    /// Bordes finos opacos de 1 px en tarjetas y cápsulas.
+    #[serde(default = "yes")]
+    pub borders_enabled: bool,
+    /// Brillo especular superior de 1 px en tarjetas Bento.
+    #[serde(default = "yes")]
+    pub specular_rim: bool,
+}
+
+impl Default for UiAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            mode: ThemeModeConfig::Dark,
+            preset: default_theme_preset(),
+            accent_rgb: None,
+            corner_radius: default_corner_radius(),
+            borders_enabled: true,
+            specular_rim: true,
+        }
+    }
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     /// Anchos (px) de las columnas del panel inferior, de izquierda a derecha.
@@ -1776,6 +2571,44 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Ajustar fuentes a los bordes y centro del lienzo al arrastrar («Stick Borders»).
+    #[serde(default = "yes")]
+    pub snap_to_edges: bool,
+    /// Ajustar fuentes a los bordes de otras fuentes visibles al arrastrar.
+    #[serde(default = "yes")]
+    pub snap_to_sources: bool,
+    /// Distancia máxima (px de lienzo) para activar el imán de bordes.
+    #[serde(default = "default_snap_sensitivity")]
+    pub snap_sensitivity_px: f32,
+    /// Modo Estudio estilo OBS (Preview editable a la izquierda + Programa en vivo a la derecha).
+    #[serde(default)]
+    pub studio_mode: bool,
+    /// Intercambiar las escenas Preview y Programa automáticamente al completar una transición.
+    #[serde(default = "yes")]
+    pub studio_swap_after_transition: bool,
+    /// Apariencia y tema visual de la interfaz (presets, modo claro/oscuro, acento y radios).
+    #[serde(default)]
+    pub appearance: UiAppearanceConfig,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            dock_columns: Vec::new(),
+            dock_height: 0.0,
+            twitch_panel: false,
+            chat_zoom: 0,
+            twitch_badges: false,
+            hidden_canvases: Vec::new(),
+            language: crate::i18n::Language::default(),
+            snap_to_edges: true,
+            snap_to_sources: true,
+            snap_sensitivity_px: default_snap_sensitivity(),
+            studio_mode: false,
+            studio_swap_after_transition: true,
+            appearance: UiAppearanceConfig::default(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -1804,6 +2637,10 @@ impl Default for Config {
             check_updates: true,
             // Un perfil nuevo no tiene novedades que contar.
             last_version: env!("CARGO_PKG_VERSION").into(),
+            active_profile: crate::profiles::DEFAULT_SLOT.into(),
+            active_collection: crate::profiles::DEFAULT_SLOT.into(),
+            active_profile_name: crate::profiles::DEFAULT_SLOT.into(),
+            active_collection_name: crate::profiles::DEFAULT_SLOT.into(),
         }
     }
 }
@@ -1890,18 +2727,28 @@ mod secrets {
     /// El secreto ya no existe: se borra de la entrada si estaba guardada.
     pub fn forget(service: &str, account: &str) {
         let key = (service.to_string(), account.to_string());
-        if known().remove(&key).is_some() {
-            if let Err(e) = del(service, account) {
-                log::warn!("No se pudo borrar {account} del almacén de secretos: {e}");
-            }
+        if known().remove(&key).is_some()
+            && let Err(e) = del(service, account)
+        {
+            log::warn!("No se pudo borrar {account} del almacén de secretos: {e}");
         }
     }
 
-    /// Borra las entradas conocidas de este servicio que ya no están en `live`.
-    pub fn prune(service: &str, live: &HashSet<String>) {
+    /// Borra las entradas conocidas de este servicio (dentro del prefijo del
+    /// perfil indicado) que ya no están en `live`.
+    pub fn prune_prefix(service: &str, prefix: &str, live: &HashSet<String>) {
         let stale: Vec<String> = known()
             .keys()
-            .filter(|(s, a)| s == service && !live.contains(a))
+            .filter(|(s, a)| {
+                if s != service || live.contains(a) {
+                    return false;
+                }
+                if prefix.is_empty() {
+                    !a.starts_with("profile:")
+                } else {
+                    a.starts_with(prefix)
+                }
+            })
             .map(|(_, a)| a.clone())
             .collect();
         for account in stale {
@@ -1950,23 +2797,58 @@ impl Config {
         base.join("Streamo").join("config.json")
     }
 
+    /// Prefijo en el almacén de secretos para el perfil activo: vacío en
+    /// `Default` (compatibilidad con perfiles existentes) y `profile:<slug>:`
+    /// en perfiles adicionales.
+    fn secret_prefix(&self) -> String {
+        Self::secret_prefix_for_slug(&self.active_profile)
+    }
+
+    pub(crate) fn secret_prefix_for_slug(slug: &str) -> String {
+        let slug = crate::profiles::slugify(slug);
+        if slug == crate::profiles::DEFAULT_SLOT {
+            String::new()
+        } else {
+            format!("profile:{slug}:")
+        }
+    }
+
+    /// Borra del almacén del sistema todos los secretos asociados a `slug`.
+    pub(crate) fn prune_profile_secrets(slug: &str) {
+        let service = secrets::service();
+        let prefix = Self::secret_prefix_for_slug(slug);
+        secrets::prune_prefix(&service, &prefix, &std::collections::HashSet::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_secret_get(account: &str) -> Option<String> {
+        let service = secrets::service();
+        secrets::get(&service, account).ok().flatten()
+    }
+
     /// Los secretos (claves de emisión, tokens OAuth y secreto del cliente de
     /// Google) con el nombre de su entrada en el almacén del sistema.
     fn secret_slots(&mut self) -> Vec<(String, &mut String)> {
+        let prefix = self.secret_prefix();
         let mut slots: Vec<(String, &mut String)> = Vec::new();
         for d in &mut self.destinations {
-            slots.push((format!("destination:{}:key", d.id), &mut d.key));
+            slots.push((format!("{prefix}destination:{}:key", d.id), &mut d.key));
         }
         if let Some(t) = &mut self.twitch {
-            slots.push(("twitch:access_token".into(), &mut t.access_token));
-            slots.push(("twitch:refresh_token".into(), &mut t.refresh_token));
+            slots.push((format!("{prefix}twitch:access_token"), &mut t.access_token));
+            slots.push((format!("{prefix}twitch:refresh_token"), &mut t.refresh_token));
         }
         if let Some(y) = &mut self.youtube {
-            slots.push(("youtube:access_token".into(), &mut y.access_token));
-            slots.push(("youtube:refresh_token".into(), &mut y.refresh_token));
+            slots.push((format!("{prefix}youtube:access_token"), &mut y.access_token));
+            slots.push((format!("{prefix}youtube:refresh_token"), &mut y.refresh_token));
         }
-        slots.push(("youtube_client:secret".into(), &mut self.youtube_client.secret));
+        slots.push((format!("{prefix}youtube_client:secret"), &mut self.youtube_client.secret));
         slots
+    }
+
+    /// Rellena los secretos del perfil activo desde el almacén del sistema.
+    pub fn reload_secrets(&mut self) {
+        self.load_secrets_from_keychain();
     }
 
     /// Rellena los secretos que el archivo no trae desde el almacén del sistema.
@@ -1994,6 +2876,7 @@ impl Config {
     fn with_secrets_in_keychain(&self) -> Config {
         let mut out = self.clone();
         let service = secrets::service();
+        let prefix = out.secret_prefix();
         let mut live = std::collections::HashSet::new();
         for (account, value) in out.secret_slots() {
             live.insert(account.clone());
@@ -2003,36 +2886,79 @@ impl Config {
                 value.clear();
             }
         }
-        // Entradas de destinos o cuentas que ya no existen.
-        secrets::prune(&service, &live);
+        // Entradas de destinos o cuentas que ya no existen en este perfil.
+        secrets::prune_prefix(&service, &prefix, &live);
         out
     }
 
     pub fn load() -> Self {
         let path = Self::path();
-        let mut cfg: Config = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(cfg) => cfg,
+        let raw_bytes = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::error!("No se pudo abrir {}: {e}", path.display());
+                }
+                None
+            }
+        };
+
+        let (mut cfg, had_config_file) = match raw_bytes {
+            Some(bytes) => match serde_json::from_slice::<Config>(&bytes) {
+                Ok(cfg) => (cfg, true),
                 Err(e) => {
                     // Se arranca con la configuración por defecto, pero el primer
                     // guardado sobrescribiría escenas, destinos y claves: se aparta
                     // antes una copia del archivo que no se pudo leer.
                     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
                     let backup = path.with_extension(format!("json.unreadable-{stamp}"));
-                    match std::fs::copy(&path, &backup) {
+                    match crate::profiles::write_bytes_atomic_0600(&backup, &bytes) {
                         Ok(_) => log::error!("No se pudo leer {} ({e}); copia en {}", path.display(), backup.display()),
                         Err(copy) => log::error!("No se pudo leer {} ({e}) ni copiarlo: {copy}", path.display()),
                     }
-                    Config::default()
+                    (Config::default(), false)
                 }
             },
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    log::error!("No se pudo abrir {}: {e}", path.display());
-                }
-                Config::default()
-            }
+            None => (Config::default(), false),
         };
+
+        cfg.active_profile = crate::profiles::slugify(&cfg.active_profile);
+        cfg.active_collection = crate::profiles::slugify(&cfg.active_collection);
+
+        let prof_path = crate::profiles::profile_path(&cfg.active_profile);
+        let coll_path = crate::profiles::collection_path(&cfg.active_collection);
+
+        if had_config_file && !prof_path.exists() && !coll_path.exists() {
+            // Migración automática y segura desde `config.json` monolítico antiguo
+            // a `profiles/Default.json` + `collections/Default.json`.
+            match crate::profiles::backup_legacy_config(&path) {
+                Ok(bak) => log::info!("Copia de seguridad previa a la migración guardada en {}", bak.display()),
+                Err(e) => log::warn!("No se pudo crear copia de seguridad antes de migrar config.json: {e}"),
+            }
+            cfg.active_profile_name = cfg.active_profile.clone();
+            cfg.active_collection_name = cfg.active_collection.clone();
+            cfg.load_secrets_from_keychain();
+            cfg.normalize();
+            if let Err(e) = cfg.save() {
+                log::warn!("No se pudo completar la migración inicial de perfiles/colecciones: {e}");
+            }
+            return cfg;
+        }
+
+        if let Ok(prof) = crate::profiles::load_profile(&cfg.active_profile) {
+            cfg.active_profile_name = prof.name.clone();
+            prof.apply_to(&mut cfg);
+        } else {
+            cfg.active_profile_name = cfg.active_profile.clone();
+        }
+
+        if let Ok(coll) = crate::profiles::load_collection(&cfg.active_collection) {
+            cfg.active_collection_name = coll.name.clone();
+            coll.apply_to(&mut cfg);
+        } else {
+            cfg.active_collection_name = cfg.active_collection.clone();
+        }
+
         cfg.load_secrets_from_keychain();
         cfg.normalize();
         cfg
@@ -2176,9 +3102,6 @@ impl Config {
 
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
         // clon antiguo en segundo plano pisaría uno más reciente.
@@ -2190,22 +3113,28 @@ impl Config {
             return Ok(());
         }
         // Claves y tokens van al almacén del sistema; si no está disponible,
-        // quedan en el archivo (0600) como antes.
-        let data = serde_json::to_vec_pretty(&self.with_secrets_in_keychain()).map_err(std::io::Error::other)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp)?;
-        #[cfg(unix)]
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        file.write_all(&data)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        // quedan en el archivo del perfil (0600) como antes.
+        let safe_cfg = self.with_secrets_in_keychain();
+        let prof_slug = crate::profiles::slugify(&safe_cfg.active_profile);
+        let coll_slug = crate::profiles::slugify(&safe_cfg.active_collection);
+        let prof_name = if safe_cfg.active_profile_name.trim().is_empty() {
+            prof_slug.clone()
+        } else {
+            safe_cfg.active_profile_name.clone()
+        };
+        let coll_name = if safe_cfg.active_collection_name.trim().is_empty() {
+            coll_slug.clone()
+        } else {
+            safe_cfg.active_collection_name.clone()
+        };
+
+        let prof_data = crate::profiles::ProfileData::from_config(&safe_cfg, prof_name);
+        let coll_data = crate::profiles::SceneCollectionData::from_config(&safe_cfg, coll_name);
+        let global = crate::profiles::GlobalConfigFile::from_config(&safe_cfg);
+
+        crate::profiles::write_json_atomic_0600(&crate::profiles::profile_path(&prof_slug), &prof_data)?;
+        crate::profiles::write_json_atomic_0600(&crate::profiles::collection_path(&coll_slug), &coll_data)?;
+        crate::profiles::write_json_atomic_0600(&path, &global)?;
         latest.insert(path, seq);
         Ok(())
     }
@@ -2508,7 +3437,7 @@ mod tests {
     #[test]
     fn screen_sources_follow_their_display_uuid() {
         let screen = |display_id, uuid: Option<&str>| {
-            let kind = SourceKind::Display { display_id, show_cursor: true, uuid: uuid.map(Into::into) };
+            let kind = SourceKind::Display { display_id, show_cursor: true, uuid: uuid.map(Into::into), restore_token: None };
             Source::new("Pantalla", kind, (1920, 1080))
         };
         let displays = [(1, "MAIN".to_string()), (9, "AAAA-MSI".to_string()), (3, "BBBB-MSI".to_string())];
@@ -2539,7 +3468,7 @@ mod tests {
 
     #[test]
     fn old_configs_load_without_crop() {
-        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None, restore_token: None }, (1920, 1080));
         source.crop = Crop { left: 4.0, ..Crop::default() };
         let mut json = serde_json::to_value(&source).unwrap();
         json.as_object_mut().unwrap().remove("crop");
@@ -2572,7 +3501,7 @@ mod canvas_tests {
     #[test]
     fn vertical_layouts_fit_the_main_canvas() {
         let mut config = Config::default();
-        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None, restore_token: None }, (1920, 1080));
         source.set_rect((960.0, 540.0, 960.0, 540.0));
         config.scenes[0].sources.push(source);
         config.ensure_vertical_layouts();
@@ -2636,7 +3565,7 @@ mod canvas_tests {
 
     #[test]
     fn old_configs_load_without_new_fields() {
-        let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
+        let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None, restore_token: None }, (1920, 1080));
         let json = serde_json::to_value(&source).unwrap();
         assert!(json.get("vertical").is_none() && json.get("effects").is_none(), "no se guardan si no se usan");
         let loaded: Source = serde_json::from_value(json).unwrap();
@@ -2841,5 +3770,32 @@ mod countdown_tests {
         assert!(!raw.contains("legacy_key"), "migrada al almacén");
         let again = Config::load();
         assert_eq!(again.destinations.iter().find(|d| d.id == id).unwrap().key, "legacy_key");
+    }
+
+    #[core::prelude::v1::test]
+    fn unreadable_config_backup_has_0600_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let path = Config::path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = b"{ not valid json: \"secret_stream_key\"";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let _ = Config::load();
+
+        let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.unreadable-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected 1 unreadable backup file");
+        let backup_path = backups[0].path();
+        assert_eq!(std::fs::read(&backup_path).unwrap(), corrupt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "unreadable config backup must have 0600 permissions");
+        }
     }
 }

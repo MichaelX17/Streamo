@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_filters;
 pub mod browser;
 pub mod capture;
 pub mod compositor;
@@ -8,10 +9,12 @@ pub mod enhanced;
 pub mod flv;
 pub mod gpu;
 pub mod media;
+pub mod obs_plugin;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
 pub mod segment;
+pub mod slideshow;
 pub mod sys;
 pub mod video_encoder;
 pub mod voice;
@@ -38,6 +41,7 @@ pub fn start_capture(
     slot: Arc<FrameSlot>,
     video: &VideoSettings,
     control: Option<Arc<media::VideoControl>>,
+    slideshow_control: Option<Arc<slideshow::SlideShowControl>>,
     consuming: &Arc<AtomicBool>,
 ) -> Arc<dyn Any + Send + Sync> {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
@@ -53,10 +57,26 @@ pub fn start_capture(
         CaptureKey::Camera(device) => {
             Arc::new(AvCapture::camera(device, slot, (video.height.min(video.width), video.fps), consuming.clone()))
         }
+        CaptureKey::CameraConfigured(device, settings) => Arc::new(AvCapture::camera_with_config(
+            device,
+            settings,
+            slot,
+            (video.height.min(video.width), video.fps),
+            consuming.clone(),
+        )),
         CaptureKey::Video(path) => {
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
         }
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
+        CaptureKey::ImageSlideShow(cfg) => Arc::new(slideshow::SlideShowPlayer::start(
+            cfg.clone(),
+            slot,
+            slideshow_control.unwrap_or_default(),
+            consuming.clone(),
+        )),
+        CaptureKey::ObsPlugin(cfg) => {
+            Arc::new(obs_plugin::ObsPluginPlayer::start(cfg.clone(), slot, consuming.clone()))
+        }
     }
 }
 

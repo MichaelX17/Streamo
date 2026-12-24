@@ -1,6 +1,7 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
+use super::audio_filters::{FilterRack, FilterTelemetry, FilterTelemetryAtomics};
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -15,15 +16,19 @@ const CHANNELS: usize = 2;
 /// Latencia máxima acumulada por entrada antes de descartar (≈170 ms).
 const MAX_BUFFERED: usize = BLOCK_FRAMES * 8;
 const PRIME_LEVEL: usize = BLOCK_FRAMES * 2;
-/// Desfase máximo absorbido como flujo continuo (25 ms = 1200 muestras):
-/// evita insertar ceros o recortar muestras por el jitter de los relojes de captura.
-const JITTER_TOLERANCE: usize = SAMPLE_RATE as usize / 40;
-/// Desfase sostenido (≈4 ms) a partir del cual se corrige la deriva del reloj
-/// del dispositivo con una muestra de más o de menos por paquete: muy por
-/// encima del jitter de entrega y muy por debajo de `JITTER_TOLERANCE`. Sin
-/// esto, un micro USB a 50 ppm acumula 25 ms en unos minutos y se corrige de
-/// golpe (un corte con fundido audible) decenas de veces en un directo largo.
-const DRIFT_SLIP: usize = SAMPLE_RATE as usize / 250;
+/// Desfase máximo absorbido como flujo continuo (80 ms = 3840 muestras):
+/// evita insertar ceros o recortar muestras por jitter del planificador de Linux/PipeWire.
+/// Sólo por encima de este umbral se aplica un resync con fundido suave.
+const JITTER_TOLERANCE: usize = SAMPLE_RATE as usize * 80 / 1000;
+/// Corrección máxima de frecuencia del PLL adaptativo (±0,15 % = ±1500 ppm,
+/// totalmente inaudible y suficiente para absorber derivas de reloj USB/PipeWire).
+const PLL_MAX_CORRECTION: f64 = 0.0015;
+/// Banda muerta del PLL (1 ms = 48 muestras): por debajo, ruta rápida 1:1 exacta.
+const PLL_DEADBAND_SAMPLES: f64 = 48.0;
+/// Ganancia proporcional del PLL (10 ms de error sostenido → 0,1 % de corrección).
+const PLL_KP: f64 = 1.0 / 480_000.0;
+/// Suavizado exponencial del error de deriva para filtrar el jitter de paquetes.
+const PLL_EMA_ALPHA: f64 = 0.08;
 
 fn load_f32(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
@@ -54,6 +59,12 @@ pub struct AudioInput {
     last_clip_ns: AtomicU64,
     /// Último aviso en el registro y recortes contados desde entonces.
     clip_log: Mutex<(u64, u32)>,
+    /// Rack de filtros listo para intercambio sin bloqueo en el hilo de audio.
+    pending_filters: Mutex<Option<FilterRack>>,
+    /// Telemetría en tiempo real del rack de filtros (pico de salida y reducción de ganancia dB).
+    filter_telemetry: Arc<FilterTelemetryAtomics>,
+    /// Nombre espejo en `streamo-obs-host` para plugins OBS (`obs_volmeter_t`, p. ej. TalkTure).
+    obs_mirror_name: parking_lot::RwLock<Option<String>>,
 }
 
 /// Tiempo que el mezclador muestra el aviso de saturación tras un recorte.
@@ -61,12 +72,29 @@ const CLIP_HOLD_NS: u64 = 3_000_000_000;
 /// Como mucho un aviso de saturación por minuto en el registro.
 const CLIP_LOG_INTERVAL_NS: u64 = 60_000_000_000;
 
-#[derive(Default)]
+/// Bloques consecutivos de silencio (~530 ms a 48 kHz / 1024 muestras) que se siguen
+/// reflejando a `streamo-obs-host` para que `obs_volmeter_t` decaiga limpiamente a -inf dB
+/// antes de pausar el envío en silencio sostenido.
+const OBS_SILENT_TAIL_BLOCKS: u8 = 25;
+
 struct InputBuffer {
     samples: VecDeque<[f32; CHANNELS]>,
     /// Ancla temporal cuando la fuente tiene reloj de presentación: instante de
     /// referencia y muestras ya consumidas desde él (sin acumular redondeos a ns).
     anchor: Option<(Instant, u64)>,
+    /// True una vez alineado el primer bloque activo: evita drenar muestras o
+    /// insertar ceros ante jitter de `block_time` menor que `JITTER_TOLERANCE`.
+    streaming: bool,
+    /// Error de deriva suavizado (en muestras; >0 fuente lenta, <0 fuente rápida).
+    drift_ema: f64,
+    /// True cuando el remuestreador fraccional PLL está activo.
+    pll_active: bool,
+    /// Paso fraccional de lectura del PLL (1.0 ± `PLL_MAX_CORRECTION`).
+    pll_step: f64,
+    /// Fase fraccional acumulada dentro de `[0.0, 1.0)`.
+    pll_frac: f64,
+    /// Búfer temporal reutilizable para mezclar sin asignaciones en estado estacionario.
+    scratch: Vec<[f32; CHANNELS]>,
     /// Lo siguiente que llegue debe entrar con fundido (el último paquete se
     /// descartó entero tras un fundido de salida).
     fade_next: bool,
@@ -75,6 +103,31 @@ struct InputBuffer {
     /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
     voice_active: bool,
     clips: ClipDetector,
+    filters: Option<FilterRack>,
+    /// Bloques consecutivos de silencio/mute ya reflejados al host OBS.
+    obs_silent_streak: u8,
+}
+
+impl Default for InputBuffer {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            anchor: None,
+            streaming: false,
+            drift_ema: 0.0,
+            pll_active: false,
+            pll_step: 1.0,
+            pll_frac: 0.0,
+            scratch: Vec::with_capacity(BLOCK_FRAMES),
+            fade_next: false,
+            one_sided: OneSided::default(),
+            voice: VoiceChain::default(),
+            voice_active: false,
+            clips: ClipDetector::default(),
+            filters: None,
+            obs_silent_streak: OBS_SILENT_TAIL_BLOCKS,
+        }
+    }
 }
 
 /// Detecta un micro que sólo entrega por un canal (una interfaz de dos entradas
@@ -148,6 +201,32 @@ impl InputBuffer {
             *pos += samples as u64;
         }
     }
+
+    fn reset_pll(&mut self) {
+        self.drift_ema = 0.0;
+        self.pll_active = false;
+        self.pll_step = 1.0;
+        self.pll_frac = 0.0;
+    }
+
+    fn update_pll(&mut self, err_samples: f64) {
+        self.drift_ema = self.drift_ema * (1.0 - PLL_EMA_ALPHA) + err_samples * PLL_EMA_ALPHA;
+        if !self.pll_active {
+            if self.drift_ema.abs() > PLL_DEADBAND_SAMPLES {
+                self.pll_active = true;
+            } else {
+                self.pll_step = 1.0;
+                return;
+            }
+        } else if self.drift_ema.abs() < PLL_DEADBAND_SAMPLES * 0.25 && self.pll_frac < 1e-4 {
+            self.pll_active = false;
+            self.pll_step = 1.0;
+            self.pll_frac = 0.0;
+            return;
+        }
+        let corr = (-self.drift_ema * PLL_KP).clamp(-PLL_MAX_CORRECTION, PLL_MAX_CORRECTION);
+        self.pll_step = 1.0 + corr;
+    }
 }
 
 fn sample_duration_u64(samples: u64) -> Duration {
@@ -188,6 +267,9 @@ impl Default for AudioInput {
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
+            pending_filters: Mutex::new(None),
+            filter_telemetry: Arc::new(FilterTelemetryAtomics::default()),
+            obs_mirror_name: parking_lot::RwLock::new(None),
         }
     }
 }
@@ -200,12 +282,39 @@ fn sanitize_stereo([l, r]: [f32; 2]) -> [f32; 2] {
 impl AudioInput {
     /// Entrada del micrófono (ver `OneSided`).
     pub fn microphone() -> Self {
-        Self { fix_one_sided: true, detect_clips: true, ..Self::default() }
+        Self {
+            fix_one_sided: true,
+            detect_clips: true,
+            obs_mirror_name: parking_lot::RwLock::new(Some("Mic".into())),
+            ..Self::default()
+        }
+    }
+
+    /// Asigna el nombre con el que esta entrada se refleja en `streamo-obs-host`.
+    pub fn set_obs_mirror_name(&self, name: Option<String>) {
+        *self.obs_mirror_name.write() = name;
     }
 
     /// Paso alto y compresor de voz (ver `voice`).
     pub fn set_voice_processing(&self, on: bool) {
         self.voice_processing.store(on, Ordering::Relaxed);
+    }
+
+    /// Reconstruye la cadena de filtros fuera del hilo de audio y la deja lista
+    /// para intercambio inmediato sin bloqueo (`try_lock`) en el siguiente bloque.
+    pub fn set_filters(&self, configs: &[crate::config::AudioFilterConfig]) {
+        let rack = FilterRack::from_configs(configs, self.filter_telemetry.clone());
+        *self.pending_filters.lock() = Some(rack);
+    }
+
+    /// Telemetría actual del rack de filtros (pico de salida + reducción de ganancia dB).
+    pub fn filter_telemetry(&self) -> FilterTelemetry {
+        self.filter_telemetry.snapshot()
+    }
+
+    /// Pico máximo reciente (sin consumirlo), usado como señal de sidechain.
+    pub fn latest_peak(&self) -> f32 {
+        load_f32(&self.peak[0]).max(load_f32(&self.peak[1]))
     }
 
     /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
@@ -230,8 +339,8 @@ impl AudioInput {
     }
 
     /// Antes del volumen: cuenta los recortes de la entrada y aplica la cadena
-    /// de voz a las `n` muestras que se van a mezclar.
-    fn process_voice(&self, buf: &mut InputBuffer, n: usize) {
+    /// de voz a las `n` muestras contiguas en `buf.scratch[..n]`.
+    fn process_voice_scratch(&self, buf: &mut InputBuffer, n: usize) {
         let voice = self.voice_processing.load(Ordering::Relaxed);
         if voice != buf.voice_active {
             buf.voice.reset();
@@ -240,17 +349,14 @@ impl AudioInput {
         if !voice && !self.detect_clips {
             return;
         }
-        let InputBuffer { samples, voice: chain, clips: detector, .. } = buf;
-        let (front, back) = samples.as_mut_slices();
-        let in_front = n.min(front.len());
+        let InputBuffer { scratch, voice: chain, clips: detector, .. } = buf;
+        let part = &mut scratch[..n];
         let mut clips = 0;
-        for part in [&mut front[..in_front], &mut back[..n - in_front]] {
-            if self.detect_clips {
-                clips += detector.scan(part);
-            }
-            if voice {
-                chain.process(part);
-            }
+        if self.detect_clips {
+            clips += detector.scan(part);
+        }
+        if voice {
+            chain.process(part);
         }
         if clips > 0 {
             self.report_clips(clips);
@@ -285,9 +391,14 @@ impl AudioInput {
         let mut buf = self.buf.lock();
         buf.samples.clear();
         buf.anchor = None;
+        buf.streaming = false;
+        buf.reset_pll();
         buf.fade_next = false;
         buf.one_sided = OneSided::default();
         buf.voice.reset();
+        if let Some(rack) = buf.filters.as_mut() {
+            rack.reset();
+        }
         buf.clips.reset();
         self.primed.store(false, Ordering::Relaxed);
     }
@@ -298,8 +409,6 @@ impl AudioInput {
         let mut buf = self.buf.lock();
         let mut first = 0;
         let mut fade_in = std::mem::take(&mut buf.fade_next);
-        // Corrección de deriva: +1 inserta una muestra, -1 la quita.
-        let mut slip = 0i8;
         if let Some(at) = at {
             if let Some(end) = buf.end() {
                 let gap = sample_distance(at, end);
@@ -307,6 +416,8 @@ impl AudioInput {
                 if gap >= MAX_BUFFERED {
                     buf.samples.clear();
                     buf.anchor = Some((at, 0));
+                    buf.streaming = false;
+                    buf.reset_pll();
                     fade_in = true;
                 } else if gap > JITTER_TOLERANCE {
                     fade_tail(&mut buf.samples);
@@ -315,23 +426,26 @@ impl AudioInput {
                     buf.samples.drain(..discard);
                     buf.advance(discard);
                     buf.samples.extend(std::iter::repeat_n([0.; CHANNELS], gap));
+                    buf.reset_pll();
                     fade_in = true;
                 } else if overlap > JITTER_TOLERANCE {
                     first = overlap.min(frames);
                     if first > 0 {
                         fade_tail(&mut buf.samples);
+                        buf.reset_pll();
                         fade_in = true;
                     }
-                } else if gap > DRIFT_SLIP {
-                    slip = 1;
-                } else if overlap > DRIFT_SLIP && frames > 1 {
-                    first = 1;
-                    slip = -1;
+                } else {
+                    // Dentro de ±JITTER_TOLERANCE (80 ms): flujo continuo sin cortes ni ceros.
+                    // La deriva sostenida del reloj se corrige suavemente en `mix_into_with_sidechain`
+                    // mediante el PLL fraccional (±0,15 %), eliminando chasquidos/"puntos".
+                    let err = if gap > 0 { gap as f64 } else { -(overlap as f64) };
+                    buf.update_pll(err);
                 }
-                // Con |at - end| <= JITTER_TOLERANCE el paquete sigue al anterior
-                // sin insertar ceros ni recortar muestras (evita chasquidos cada 512 muestras).
             } else {
                 buf.anchor = Some((at, 0));
+                buf.streaming = false;
+                buf.reset_pll();
             }
         }
         let buffered = buf.samples.len();
@@ -353,12 +467,6 @@ impl AudioInput {
         if self.fix_one_sided {
             let buf = &mut *buf;
             buf.one_sided.process(&mut buf.samples, added_at);
-        }
-        if slip > 0 && buf.samples.len() > added_at {
-            // Una muestra interpolada entre la anterior y la primera nueva.
-            let next = buf.samples[added_at];
-            let prev = if added_at > 0 { buf.samples[added_at - 1] } else { next };
-            buf.samples.insert(added_at, [(prev[0] + next[0]) * 0.5, (prev[1] + next[1]) * 0.5]);
         }
         if fade_in {
             if buf.samples.len() > added_at {
@@ -445,22 +553,69 @@ impl AudioInput {
     }
 
     /// Suma un bloque al `mix`. Devuelve true si la entrada aportó muestras a la mezcla.
+    #[cfg(test)]
     fn mix_into(&self, mix: &mut [f32], block_time: Instant) -> bool {
+        self.mix_into_with_sidechain(mix, block_time, 0.0, 0.0)
+    }
+
+    fn mix_into_with_sidechain(&self, mix: &mut [f32], block_time: Instant, mic_peak: f32, system_peak: f32) -> bool {
         let (mix, remainder) = mix.as_chunks_mut::<CHANNELS>();
         debug_assert!(remainder.is_empty());
         let mut buf = self.buf.lock();
+        if let Some(mut pending) = self.pending_filters.try_lock()
+            && let Some(rack) = pending.take()
+        {
+            buf.filters = Some(rack);
+        }
         let offset = if let Some(start) = buf.start() {
-            let late = sample_distance(block_time, start).min(buf.samples.len());
-            buf.samples.drain(..late);
-            buf.advance(late);
-            let start = buf.start().unwrap();
-            let offset = sample_distance(start, block_time).min(mix.len());
-            let count = (mix.len() - offset).min(buf.samples.len());
-            buf.advance(count);
-            if count == 0 {
-                return false;
+            if !buf.streaming {
+                let late = sample_distance(block_time, start).min(buf.samples.len());
+                if late > 0 {
+                    buf.samples.drain(..late);
+                    buf.advance(late);
+                    if late > JITTER_TOLERANCE && !buf.samples.is_empty() {
+                        fade_head(&mut buf.samples, 0);
+                    }
+                }
+                let start = buf.start().unwrap();
+                let offset = sample_distance(start, block_time).min(mix.len());
+                if offset >= mix.len() || buf.samples.is_empty() {
+                    return false;
+                }
+                buf.streaming = true;
+                offset
+            } else {
+                let late = sample_distance(block_time, start);
+                let early = sample_distance(start, block_time);
+                if late > JITTER_TOLERANCE {
+                    // Discontinuidad real (>80 ms): resync con fundido de entrada.
+                    let drop_n = late.min(buf.samples.len());
+                    buf.samples.drain(..drop_n);
+                    buf.advance(drop_n);
+                    buf.reset_pll();
+                    if buf.samples.is_empty() {
+                        buf.streaming = false;
+                        return false;
+                    }
+                    fade_head(&mut buf.samples, 0);
+                    0
+                } else if early > JITTER_TOLERANCE {
+                    buf.reset_pll();
+                    if early >= mix.len() || buf.samples.is_empty() {
+                        buf.streaming = false;
+                        return false;
+                    }
+                    fade_head(&mut buf.samples, 0);
+                    early
+                } else {
+                    // Dentro de ±80 ms: mezcla continua sin cortes ni huecos de ceros.
+                    if buf.samples.is_empty() {
+                        buf.streaming = false;
+                        return false;
+                    }
+                    0
+                }
             }
-            offset
         } else {
             if !self.primed.load(Ordering::Relaxed) {
                 if buf.samples.len() < PRIME_LEVEL {
@@ -476,35 +631,114 @@ impl AudioInput {
             }
             0
         };
+
         let mix = &mut mix[offset..];
-        let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) };
-        let mut peak = [0f32; 2];
-        let n = mix.len().min(buf.samples.len());
-        if gain == 0.0 {
-            buf.samples.drain(..n);
-            return false;
+        let out_cap = mix.len();
+        if buf.scratch.len() < out_cap {
+            buf.scratch.resize(out_cap, [0.0; CHANNELS]);
         }
-        self.process_voice(&mut buf, n);
-        let buf = &mut buf.samples;
-        // Por tramos contiguos del búfer circular (bucles que el compilador vectoriza).
-        let (front, back) = buf.as_slices();
-        let front = &front[..n.min(front.len())];
-        let back = &back[..n - front.len()];
-        let (first, second) = mix[..n].split_at_mut(front.len());
-        for (dst, src) in [(first, front), (second, back)] {
-            for (out, sample) in dst.iter_mut().zip(src) {
-                for ch in 0..CHANNELS {
-                    let v = sample[ch] * gain;
-                    out[ch] += v;
-                    peak[ch] = peak[ch].max(v.abs());
+
+        let n = if !buf.pll_active && buf.pll_frac == 0.0 {
+            let n = out_cap.min(buf.samples.len());
+            if n == 0 {
+                return false;
+            }
+            {
+                let InputBuffer { samples, scratch, .. } = &mut *buf;
+                let (front, back) = samples.as_slices();
+                let in_front = n.min(front.len());
+                scratch[..in_front].copy_from_slice(&front[..in_front]);
+                if n > in_front {
+                    scratch[in_front..n].copy_from_slice(&back[..n - in_front]);
                 }
             }
+            buf.samples.drain(..n);
+            buf.advance(n);
+            n
+        } else {
+            let step = buf.pll_step;
+            let mut pos = buf.pll_frac;
+            let avail = buf.samples.len();
+            let mut n = 0usize;
+            {
+                let InputBuffer { samples, scratch, .. } = &mut *buf;
+                while n < out_cap {
+                    let idx = pos.floor() as usize;
+                    if idx >= avail {
+                        break;
+                    }
+                    let frac = (pos - idx as f64) as f32;
+                    let a = samples[idx];
+                    let b = if idx + 1 < avail { samples[idx + 1] } else { a };
+                    scratch[n] = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+                    pos += step;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return false;
+            }
+            let consumed = (pos.floor() as usize).min(avail);
+            buf.samples.drain(..consumed);
+            buf.pll_frac = (pos - consumed as f64).clamp(0.0, 0.999_999);
+            buf.advance(n);
+            n
+        };
+
+        if buf.samples.is_empty() && n < out_cap {
+            buf.streaming = false;
         }
-        buf.drain(..n);
-        for ch in 0..2 {
+
+        let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) };
+        if gain == 0.0 {
+            if super::obs_plugin::is_audio_mirror_active()
+                && buf.obs_silent_streak < OBS_SILENT_TAIL_BLOCKS
+                && let Some(guard) = self.obs_mirror_name.try_read()
+                && let Some(mirror_name) = guard.as_deref()
+            {
+                buf.obs_silent_streak = buf.obs_silent_streak.saturating_add(1);
+                buf.scratch[..n].fill([0.0, 0.0]);
+                super::obs_plugin::mirror_audio_block(mirror_name, &buf.scratch[..n]);
+            }
+            return false;
+        }
+        self.process_voice_scratch(&mut buf, n);
+        {
+            let InputBuffer { scratch, filters, .. } = &mut *buf;
+            if let Some(rack) = filters.as_mut()
+                && !rack.is_empty()
+            {
+                rack.process(&mut scratch[..n], mic_peak, system_peak);
+            }
+        }
+        let mut peak = [0f32; 2];
+        for (out, sample) in mix[..n].iter_mut().zip(&mut buf.scratch[..n]) {
+            for ch in 0..CHANNELS {
+                let v = sample[ch] * gain;
+                sample[ch] = v;
+                out[ch] += v;
+                peak[ch] = peak[ch].max(v.abs());
+            }
+        }
+        if super::obs_plugin::is_audio_mirror_active() {
+            let is_silent = peak[0] < 1e-6 && peak[1] < 1e-6;
+            if !is_silent {
+                buf.obs_silent_streak = 0;
+            }
+            if (!is_silent || buf.obs_silent_streak < OBS_SILENT_TAIL_BLOCKS)
+                && let Some(guard) = self.obs_mirror_name.try_read()
+                && let Some(mirror_name) = guard.as_deref()
+            {
+                if is_silent {
+                    buf.obs_silent_streak = buf.obs_silent_streak.saturating_add(1);
+                }
+                super::obs_plugin::mirror_audio_block(mirror_name, &buf.scratch[..n]);
+            }
+        }
+        for (ch, &p) in peak.iter().enumerate() {
             let prev = load_f32(&self.peak[ch]);
-            if peak[ch] > prev {
-                store_f32(&self.peak[ch], peak[ch]);
+            if p > prev {
+                store_f32(&self.peak[ch], p);
             }
         }
         true
@@ -523,8 +757,8 @@ fn fade_tail(samples: &mut VecDeque<[f32; CHANNELS]>) {
     let start = samples.len() - n;
     for i in 0..n {
         let gain = (n - 1 - i) as f32 / (n - 1) as f32;
-        for ch in 0..CHANNELS {
-            samples[start + i][ch] *= gain;
+        for s in &mut samples[start + i] {
+            *s *= gain;
         }
     }
 }
@@ -537,8 +771,8 @@ fn fade_head(samples: &mut VecDeque<[f32; CHANNELS]>, from: usize) {
     }
     for i in 0..n {
         let gain = i as f32 / (n - 1) as f32;
-        for ch in 0..CHANNELS {
-            samples[from + i][ch] *= gain;
+        for s in &mut samples[from + i] {
+            *s *= gain;
         }
     }
 }
@@ -672,7 +906,7 @@ impl Encoding {
                     log::warn!("Error del codificador AAC ({} seguidos): {e:#}", self.failures);
                 }
                 // Si reiniciarlo no basta, uno nuevo (si no, el directo sigue sin audio).
-                if self.failures % 8 == 0 {
+                if self.failures.is_multiple_of(8) {
                     match aac_encoder(self.rate, self.bitrate_kbps) {
                         Ok(fresh) => {
                             self.encoder = fresh;
@@ -697,18 +931,24 @@ pub struct Mixer {
     encodings: Mutex<Vec<Encoding>>,
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
+    master_volume: AtomicU32,
+    master_muted: AtomicBool,
     master_peak: [AtomicU32; 2],
     running: AtomicBool,
 }
 
 impl Mixer {
     pub fn start() -> Arc<Self> {
+        let system = Arc::new(AudioInput::default());
+        system.set_obs_mirror_name(Some("System Audio".into()));
         let mixer = Arc::new(Self {
             mic: Arc::new(AudioInput::microphone()),
-            system: Arc::new(AudioInput::default()),
+            system,
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(true),
         });
@@ -752,35 +992,47 @@ impl Mixer {
 
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
         mix.fill(0.0);
-        self.mic.mix_into(mix, block_time);
-        self.system.mix_into(mix, block_time);
+        let prev_mic = self.mic.latest_peak();
+        let prev_sys = self.system.latest_peak();
+        let mut any_input = self.mic.mix_into_with_sidechain(mix, block_time, prev_mic, prev_sys);
+        let cur_mic = self.mic.latest_peak();
+        any_input |= self.system.mix_into_with_sidechain(mix, block_time, cur_mic, prev_sys);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
-            input.mix_into(mix, block_time);
+            any_input |= input.mix_into_with_sidechain(mix, block_time, cur_mic, prev_sys);
             true
         });
-        // También sin entradas: el limitador retrasa la señal y tiene que
-        // soltar lo último que sonó.
+        // Camino rápido para bloques mudos: si ninguna entrada aportó señal (o sólo entregó
+        // ceros exactos; `s != 0.0` devuelve true para NaN/Inf) y el limitador ya drenó su
+        // cola (`LIMITER_LOOKAHEAD` + release), omitimos limitador y bucle `soft_clip`.
+        let input_silent = !any_input || !mix.iter().any(|&s| s != 0.0);
         let (frames, _) = mix.as_chunks_mut::<CHANNELS>();
-        {
+        let active = {
             let mut limiter = self.limiter.lock();
             if discontinuity {
                 limiter.reset();
             }
-            limiter.process(frames);
-        }
-        // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
-        let mut peak = [0f32; 2];
-        for frame in frames {
-            for ch in 0..CHANNELS {
-                let s = soft_clip(frame[ch]);
-                frame[ch] = s;
-                peak[ch] = peak[ch].max(s.abs());
+            limiter.process_with_hint(frames, input_silent)
+        };
+        if active {
+            // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
+            let master_gain = if self.master_muted.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                load_f32(&self.master_volume).clamp(0.0, 2.0)
+            };
+            let mut peak = [0f32; 2];
+            for frame in frames {
+                for ch in 0..CHANNELS {
+                    let s = soft_clip(frame[ch] * master_gain);
+                    frame[ch] = s;
+                    peak[ch] = peak[ch].max(s.abs());
+                }
             }
-        }
-        for ch in 0..2 {
-            if peak[ch] > load_f32(&self.master_peak[ch]) {
-                store_f32(&self.master_peak[ch], peak[ch]);
+            for (ch, &p) in peak.iter().enumerate() {
+                if p > load_f32(&self.master_peak[ch]) {
+                    store_f32(&self.master_peak[ch], p);
+                }
             }
         }
         for encoding in self.encodings.lock().iter_mut() {
@@ -791,6 +1043,14 @@ impl Mixer {
     /// Añade una entrada a la mezcla mientras siga viva.
     pub fn add_input(&self, input: &Arc<AudioInput>) {
         self.media.lock().push(Arc::downgrade(input));
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        store_f32(&self.master_volume, volume.clamp(0.0, 2.0));
+    }
+
+    pub fn set_master_muted(&self, muted: bool) {
+        self.master_muted.store(muted, Ordering::Relaxed);
     }
 
     pub fn take_master_peak(&self) -> (f32, f32) {
@@ -881,10 +1141,47 @@ mod tests {
     }
 
     #[test]
+    fn master_mute_and_volume_control_output() {
+        let mixer = Mixer {
+            mic: Arc::default(),
+            system: Arc::default(),
+            media: Mutex::default(),
+            encodings: Mutex::default(),
+            limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
+            master_peak: Default::default(),
+            running: AtomicBool::new(false),
+        };
+        let t0 = Instant::now();
+        let mut mix = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..4 {
+            mixer.mic.push_interleaved(&[0.4; BLOCK_FRAMES], 1, None);
+            mixer.process(&mut mix, t0 + sample_duration(i * BLOCK_FRAMES), false);
+        }
+        let full_peak = mixer.take_master_peak().0;
+        assert!(full_peak > 0.2, "expected non-zero unmuted peak, got {full_peak}");
+
+        // Half master volume -> peak drops ~50%
+        mixer.set_master_volume(0.5);
+        mixer.mic.push_interleaved(&[0.4; BLOCK_FRAMES], 1, None);
+        mixer.process(&mut mix, t0 + sample_duration(4 * BLOCK_FRAMES), false);
+        let half_peak = mixer.take_master_peak().0;
+        assert!(half_peak < full_peak * 0.65 && half_peak > full_peak * 0.35, "half={half_peak} full={full_peak}");
+
+        // Muted master -> complete silence
+        mixer.set_master_muted(true);
+        mixer.mic.push_interleaved(&[0.4; BLOCK_FRAMES], 1, None);
+        mixer.process(&mut mix, t0 + sample_duration(5 * BLOCK_FRAMES), false);
+        assert_eq!(mixer.take_master_peak(), (0.0, 0.0));
+        assert!(mix.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_volume: AtomicU32::new(1.0f32.to_bits()), master_muted: AtomicBool::new(false), master_peak: Default::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -914,7 +1211,7 @@ mod tests {
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_volume: AtomicU32::new(1.0f32.to_bits()), master_muted: AtomicBool::new(false), master_peak: Default::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
@@ -944,7 +1241,7 @@ mod tests {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_volume: AtomicU32::new(1.0f32.to_bits()), master_muted: AtomicBool::new(false), master_peak: Default::default(), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -980,7 +1277,7 @@ mod tests {
         let total = BLOCK_FRAMES * 4;
         let signal: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
         let jitters: [i64; 8] = [0, 2, -1, 3, -2, 1, -3, 2];
-        for (idx, chunk) in signal.chunks_exact(512).enumerate() {
+        for (idx, chunk) in signal.as_chunks::<512>().0.iter().enumerate() {
             let nominal = idx as i64 * 512 + jitters[idx % jitters.len()];
             let at = if nominal >= 0 {
                 block + sample_duration(nominal as usize)
@@ -990,7 +1287,7 @@ mod tests {
             input.push_interleaved(chunk, 1, Some(at));
         }
         let mut mix = vec![0.; total * CHANNELS];
-        for (i, part) in mix.chunks_exact_mut(BLOCK_FRAMES * CHANNELS).enumerate() {
+        for (i, part) in mix.as_chunks_mut::<{ BLOCK_FRAMES * CHANNELS }>().0.iter_mut().enumerate() {
             assert!(input.mix_into(part, block + sample_duration(i * BLOCK_FRAMES)));
         }
         let expected: Vec<f32> = signal.iter().flat_map(|&v| [v, v]).collect();
@@ -1005,7 +1302,7 @@ mod tests {
             input.push_interleaved(&[0.4; 40], 1, at(shift + 40 + real_gap));
             let blocks = (shift + 80 + real_gap).div_ceil(BLOCK_FRAMES);
             let mut mix = vec![0.; blocks * BLOCK_FRAMES * CHANNELS];
-            for (i, part) in mix.chunks_exact_mut(BLOCK_FRAMES * CHANNELS).enumerate() {
+            for (i, part) in mix.as_chunks_mut::<{ BLOCK_FRAMES * CHANNELS }>().0.iter_mut().enumerate() {
                 input.mix_into(part, block + sample_duration(i * BLOCK_FRAMES));
             }
             let frame = |idx: usize| mix[idx * 2];
@@ -1140,6 +1437,8 @@ mod tests {
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
         };
@@ -1164,6 +1463,8 @@ mod tests {
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
         };
@@ -1185,6 +1486,32 @@ mod tests {
         mixer.take_master_peak();
         mixer.process(&mut mix, Instant::now(), false);
         assert_eq!(mixer.take_master_peak(), (0., 0.));
+        assert!(mixer.limiter.lock().is_settled(), "tras drenar la cola muda el limitador debe asentarse");
+    }
+
+    #[test]
+    fn mixer_silent_fast_path_sanitizes_nan_and_settles_after_tail() {
+        let mixer = Mixer {
+            mic: Arc::new(AudioInput::default()),
+            system: Arc::new(AudioInput::default()),
+            media: Mutex::new(Vec::new()),
+            encodings: Mutex::default(),
+            limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
+            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            running: AtomicBool::new(false),
+        };
+        let mut mix = vec![1.0f32; BLOCK_FRAMES * CHANNELS];
+        assert!(mixer.limiter.lock().is_settled());
+        mixer.process(&mut mix, Instant::now(), false);
+        assert!(mix.iter().all(|&s| s == 0.0));
+        assert!(mixer.limiter.lock().is_settled());
+
+        // Un NaN inyectado por un driver defectuoso nunca puede activar el fast-path.
+        mixer.system.push_interleaved(&vec![f32::NAN; BLOCK_FRAMES * 6], 2, None);
+        mixer.process(&mut mix, Instant::now(), false);
+        assert!(mix.iter().all(|s| s.is_finite()), "NaN debe quedar saneado a 0.0");
     }
 
     #[test]
@@ -1197,6 +1524,8 @@ mod tests {
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
+            master_volume: AtomicU32::new(1.0f32.to_bits()),
+            master_muted: AtomicBool::new(false),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
         };
@@ -1245,8 +1574,8 @@ mod tests {
         let mut buf = input.buf.lock();
         let out = buf.samples.make_contiguous().as_flattened();
         assert_eq!(out.len(), 480 * CHANNELS);
-        assert!(out.chunks_exact(2).all(|pair| pair[0] == -pair[1]));
-        assert!(out.chunks_exact(2).map(|pair| pair[0]).is_sorted());
+        assert!(out.as_chunks::<2>().0.iter().all(|pair| pair[0] == -pair[1]));
+        assert!(out.as_chunks::<2>().0.iter().map(|pair| pair[0]).is_sorted());
         assert!((out[240 * CHANNELS] - 0.5).abs() < 0.01);
     }
 
@@ -1285,5 +1614,195 @@ mod tests {
             input.push_interleaved(&vec![0.1f32; BLOCK_FRAMES * 2], 2, None);
         }
         assert!(input.buf.lock().samples.len() <= MAX_BUFFERED);
+    }
+
+    #[test]
+    fn monotonic_sample_clock_prevents_burst_artifacts_and_preserves_sine_continuity() {
+        // Simula entregas en ráfaga de 480 frames (10 ms a 48 kHz) con reloj monotónico
+        // por muestras (como `pa_stream` en Linux): no debe haber huecos, deslizamientos
+        // ni fundidos espurios, y la onda senoidal debe salir intacta hasta el codificador AAC.
+        let input = AudioInput::default();
+        let origin = Instant::now();
+        let chunk_frames = 480usize;
+        let total_chunks = 16usize; // 7680 frames = 160 ms
+        let mut expected = Vec::with_capacity(chunk_frames * total_chunks);
+        let mut delivered = 0u64;
+
+        for c in 0..total_chunks {
+            let mut pkt = Vec::with_capacity(chunk_frames * CHANNELS);
+            for i in 0..chunk_frames {
+                let idx = c * chunk_frames + i;
+                let s = (std::f32::consts::TAU * 440.0 * idx as f32 / SAMPLE_RATE as f32).sin() * 0.5;
+                expected.push(s);
+                pkt.push(s);
+                pkt.push(s);
+            }
+            let ts = origin + sample_duration_u64(delivered);
+            input.push_interleaved(&pkt, CHANNELS, Some(ts));
+            delivered += chunk_frames as u64;
+        }
+
+        let buf = input.buf.lock();
+        assert_eq!(buf.samples.len(), expected.len(), "no deben insertarse ni descartarse muestras");
+        for (i, (&got, &want)) in buf.samples.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got[0] - want).abs() < 1e-6 && (got[1] - want).abs() < 1e-6,
+                "discontinuidad o fundido espurio en muestra {i}: got={got:?}, want={want}"
+            );
+        }
+        drop(buf);
+
+        // Además comprobamos que los bloques mezclados se codifican limpiamente a AAC-LC.
+        let mut mix = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+        let mut enc = platform::aac::AacEncoder::new(SAMPLE_RATE, SAMPLE_RATE, CHANNELS as u32, BLOCK_FRAMES as u32, 160_000)
+            .expect("codificador AAC");
+        let mut packets = 0usize;
+        let mut block_time = origin + sample_duration(PRIME_LEVEL);
+        for _ in 0..5 {
+            mix.fill(0.0);
+            if input.mix_into(&mut mix, block_time)
+                && let Some(pkt) = enc.encode(&mix).expect("encode AAC")
+            {
+                assert!(!pkt.is_empty());
+                packets += 1;
+            }
+            block_time += sample_duration(BLOCK_FRAMES);
+        }
+        assert!(packets >= 3, "esperaba >=3 paquetes AAC limpios, obtuvo {packets}");
+    }
+
+    #[test]
+    fn playout_margin_prevents_underrun_zeros_in_realtime_mixer_blocks() {
+        // Reproduce el ciclo real del mezclador (`block_time = now - 21,33 ms`) con
+        // captura en bloques de 480 frames (10 ms) + `CAPTURE_PLAYOUT` (50 ms): ningún
+        // bloque mezclado tras el cebado puede tener ceros por subdesbordamiento.
+        let playout = super::super::devices::CAPTURE_PLAYOUT;
+        let input = AudioInput::default();
+        let start = Instant::now();
+        let mut produced_frames = 0u64;
+        let mut mix = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+        let mut active_blocks = 0usize;
+
+        for tick in 0..30u64 {
+            let now = start + sample_duration_u64((tick + 1) * BLOCK_FRAMES as u64);
+            // Llegan bloques de 480 frames hasta cubrir `now` (en ráfagas de 2-3 por tick).
+            while start + sample_duration_u64(produced_frames + 480) <= now {
+                let mut pkt = Vec::with_capacity(480 * CHANNELS);
+                for i in 0..480 {
+                    let s = 0.25 + 0.1 * ((produced_frames + i as u64) as f32 * 0.05).sin();
+                    pkt.push(s);
+                    pkt.push(s);
+                }
+                let ts = start + sample_duration_u64(produced_frames) + playout;
+                input.push_interleaved(&pkt, CHANNELS, Some(ts));
+                produced_frames += 480;
+            }
+            let block_time = start + sample_duration_u64(tick * BLOCK_FRAMES as u64);
+            mix.fill(0.0);
+            if input.mix_into(&mut mix, block_time) {
+                active_blocks += 1;
+                // A partir del 2º bloque activo (el 1º puede empezar a mitad del bloque al vencer `playout`),
+                // todas las 1024 muestras deben ser no nulas (cero huecos de silencio).
+                if active_blocks >= 2 {
+                    assert!(
+                        mix.iter().all(|&v| v.abs() > 0.05),
+                        "hueco de ceros por subdesbordamiento en el bloque activo {active_blocks}"
+                    );
+                }
+            }
+        }
+        assert!(active_blocks >= 20, "esperaba >=20 bloques continuos, obtuvo {active_blocks}");
+    }
+
+    #[test]
+    fn linux_scheduler_jitter_and_50ppm_drift_produce_click_free_sine() {
+        // Simula 20 s de onda senoidal a 440 Hz con jitter realista del planificador
+        // de Linux (1–15 ms en captura y en `block_time`) + deriva de reloj de ±50 ppm.
+        // Verifica: cero huecos a cero, cero saltos/chasquidos ("puntos") y cola acotada.
+        for drift in [1.00005f64, 0.99995f64] {
+            let input = AudioInput::default();
+            let origin = Instant::now();
+            let packet = 480usize;
+            let lead = Duration::from_millis(50);
+            let mut produced = 0u64;
+            let total_blocks = 20 * SAMPLE_RATE as usize / BLOCK_FRAMES;
+            let mut prev_sample: Option<f32> = None;
+            let mut active_blocks = 0usize;
+            let mut max_delta = 0.0f32;
+            // Derivada máxima de sin(2*pi*440*t)*0.5 a 48 kHz ≈ 0.0288 por muestra.
+            let max_allowed_delta = 0.055f32;
+            // Patrón determinista de jitter de 1–15 ms (en microsegundos).
+            let jitter_us: [i64; 11] = [0, 3_200, -1_800, 11_500, -4_500, 14_800, -2_100, 7_400, -6_000, 9_100, 1_500];
+
+            for block in 0..total_blocks {
+                let nominal_block = origin + sample_duration(block * BLOCK_FRAMES);
+                // Jitter realista en `block_time` (hasta ±8 ms)
+                let b_jit = jitter_us[(block * 3) % jitter_us.len()] / 2;
+                let block_time = if b_jit >= 0 {
+                    nominal_block + Duration::from_micros(b_jit as u64)
+                } else {
+                    nominal_block.checked_sub(Duration::from_micros((-b_jit) as u64)).unwrap_or(nominal_block)
+                };
+
+                loop {
+                    let pkt_nominal = origin + Duration::from_secs_f64(produced as f64 / (SAMPLE_RATE as f64 * drift));
+                    if pkt_nominal > nominal_block + lead {
+                        break;
+                    }
+                    let p_jit = jitter_us[(produced as usize / packet) % jitter_us.len()];
+                    let at = if p_jit >= 0 {
+                        pkt_nominal + Duration::from_micros(p_jit as u64)
+                    } else {
+                        pkt_nominal.checked_sub(Duration::from_micros((-p_jit) as u64)).unwrap_or(pkt_nominal)
+                    };
+                    let mut pkt = Vec::with_capacity(packet * CHANNELS);
+                    for i in 0..packet {
+                        let s = (std::f32::consts::TAU * 440.0 * (produced + i as u64) as f32 / SAMPLE_RATE as f32)
+                            .sin()
+                            * 0.5;
+                        pkt.push(s);
+                        pkt.push(s);
+                    }
+                    input.push_interleaved(&pkt, CHANNELS, Some(at));
+                    produced += packet as u64;
+                }
+
+                let mut mix = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+                if input.mix_into(&mut mix, block_time) {
+                    active_blocks += 1;
+                    if active_blocks >= 2 {
+                        let mut consecutive_zeros = 0usize;
+                        for frame in mix.as_chunks::<CHANNELS>().0 {
+                            let s = frame[0];
+                            if s.abs() < 1e-6 {
+                                consecutive_zeros += 1;
+                                assert!(
+                                    consecutive_zeros < 4,
+                                    "hueco de ceros detectado en bloque {block} (deriva {drift})"
+                                );
+                            } else {
+                                consecutive_zeros = 0;
+                            }
+                            if let Some(prev) = prev_sample {
+                                let d = (s - prev).abs();
+                                max_delta = max_delta.max(d);
+                                assert!(
+                                    d <= max_allowed_delta,
+                                    "chasquido/salto en bloque {block} (deriva {drift}): delta={d} (prev={prev}, cur={s})"
+                                );
+                            }
+                            prev_sample = Some(s);
+                        }
+                    }
+                }
+            }
+            assert!(active_blocks > 800, "esperaba >800 bloques activos, obtuvo {active_blocks}");
+            assert!(
+                max_delta <= max_allowed_delta,
+                "deriva {drift}: delta máximo {max_delta} supera {max_allowed_delta}"
+            );
+            let buffered = input.buf.lock().samples.len();
+            assert!(buffered < JITTER_TOLERANCE * 2, "deriva {drift}: cola {buffered} muestras");
+        }
     }
 }

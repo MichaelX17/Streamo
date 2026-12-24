@@ -1,12 +1,18 @@
 //! Métricas de GPU, temperatura y ahorro de energía en macOS (`IOKit` + `NSProcessInfo`).
 
-pub use crate::ThermalState;
+pub use crate::{GpuUsage, GpuUsageScope, ThermalState};
 
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 
+/// Uso de la GPU (%) junto con su ámbito (`SystemWide` vía `IOAccelerator`).
+pub fn gpu_usage(registry_id: Option<u64>) -> Option<GpuUsage> {
+    crate::iokit::accelerator_utilization(registry_id)
+        .map(|percent| GpuUsage { percent, scope: GpuUsageScope::SystemWide })
+}
+
 /// Uso de la GPU (%) reportado por `IOAccelerator`.
 pub fn gpu_utilization(registry_id: Option<u64>) -> Option<f32> {
-    crate::iokit::accelerator_utilization(registry_id)
+    gpu_usage(registry_id).map(|u| u.percent)
 }
 
 /// Estado térmico reportado por `NSProcessInfo`.

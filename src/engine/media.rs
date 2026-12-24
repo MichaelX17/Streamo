@@ -4,10 +4,11 @@
 
 use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;
-use platform::media::{MediaAsset, MediaReader};
+use platform::media::{MediaAsset, MediaReader, MediaReaderOptions};
+pub use platform::media::is_network_url;
 use platform::with_autorelease_pool;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Margen de decodificación. Ambas pistas conservan su hora de presentación.
@@ -21,15 +22,79 @@ const MAX_WAIT: Duration = Duration::from_millis(20);
 const MAX_DURATION_SECS: f64 = 1.0e7;
 const CHANNELS: usize = 2;
 
-/// Ajustes que cambian sin reiniciar la reproducción.
+/// Ajustes y controles de transporte que cambian sin reiniciar la fuente.
 pub struct VideoControl {
     pub audio: Arc<AudioInput>,
     pub looping: AtomicBool,
+    pub paused: AtomicBool,
+    pub restart_requested: AtomicBool,
+    pub restart_on_activate: AtomicBool,
+    pub speed_percent: AtomicU32,
+    pub hw_decode: AtomicBool,
+    /// Posición de seek pendiente en milisegundos (`< 0` = ninguno).
+    seek_ms: AtomicI64,
+    position_ms: AtomicU64,
+    duration_ms: AtomicU64,
 }
 
 impl Default for VideoControl {
     fn default() -> Self {
-        Self { audio: Arc::new(AudioInput::default()), looping: AtomicBool::new(true) }
+        Self {
+            audio: Arc::new(AudioInput::default()),
+            looping: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            restart_requested: AtomicBool::new(false),
+            restart_on_activate: AtomicBool::new(true),
+            speed_percent: AtomicU32::new(100),
+            hw_decode: AtomicBool::new(false),
+            seek_ms: AtomicI64::new(-1),
+            position_ms: AtomicU64::new(0),
+            duration_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl VideoControl {
+    pub fn play(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn restart(&self) {
+        self.paused.store(false, Ordering::Release);
+        self.restart_requested.store(true, Ordering::Release);
+    }
+
+    pub fn seek_secs(&self, secs: f64) {
+        let ms = (secs.max(0.0) * 1000.0).round() as i64;
+        self.seek_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        self.position_ms.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_ms.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    fn take_seek(&self) -> Option<Duration> {
+        let ms = self.seek_ms.swap(-1, Ordering::AcqRel);
+        (ms >= 0).then(|| Duration::from_millis(ms as u64))
+    }
+
+    fn reader_options(&self) -> MediaReaderOptions {
+        MediaReaderOptions {
+            speed_percent: self.speed_percent.load(Ordering::Relaxed).clamp(25, 400),
+            hw_decode: self.hw_decode.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -84,8 +149,10 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
     }
     // Un disco externo que aún no se ha montado (o iCloud descargando el
     // archivo) no deja la fuente vacía para siempre: se espera a que aparezca.
+    // Para streams de red (RTMP/HLS/RTSP/HTTP) se omite la comprobación de archivo local.
+    let network = is_network_url(path);
     let mut warned = false;
-    while !std::path::Path::new(path).is_file() {
+    while !network && !std::path::Path::new(path).is_file() {
         if !warned {
             warned = true;
             log::warn!("Vídeo no encontrado: {path}; se esperará a que aparezca");
@@ -103,6 +170,7 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
     // trata como desconocida.
     let known = duration.is_finite() && duration > 0.0 && duration < MAX_DURATION_SECS;
     let duration = Duration::from_secs_f64(if known { duration } else { 0.0 });
+    control.duration_ms.store(duration.as_millis() as u64, Ordering::Release);
     // Con duración desconocida no se puede retomar a mitad: siempre con imagen,
     // y la pasada no se corta aunque nadie use los frames.
     let has_audio = asset.has_audio();
@@ -111,6 +179,35 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
     // Dónde sigue la pasada en curso tras un cambio (posición y audio entregado).
     let mut resume: Option<(Duration, Duration)> = None;
     while !cancelled.load(Ordering::Relaxed) {
+        if control.is_paused() {
+            let mut resumed_pos = resume.map(|(at, _)| at).unwrap_or_default();
+            while control.is_paused() && !cancelled.load(Ordering::Relaxed) {
+                if control.restart_requested.swap(false, Ordering::AcqRel) {
+                    resumed_pos = Duration::ZERO;
+                    control.paused.store(false, Ordering::Release);
+                    break;
+                }
+                if let Some(target) = control.take_seek() {
+                    resumed_pos = target;
+                    control.position_ms.store(target.as_millis() as u64, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            origin = super::sys::video_ticks(Instant::now(), fps).2 - resumed_pos;
+            resume = Some((resumed_pos, resumed_pos));
+        }
+        if control.restart_requested.swap(false, Ordering::AcqRel) {
+            origin = super::sys::video_ticks(Instant::now(), fps).2;
+            resume = None;
+        }
+        if let Some(target) = control.take_seek() {
+            let clamped = if !duration.is_zero() { target.min(duration) } else { target };
+            origin = super::sys::video_ticks(Instant::now(), fps).2 - clamped;
+            resume = Some((clamped, clamped));
+        }
         if let Some(ahead) = origin.checked_duration_since(Instant::now())
             && ahead > VIDEO_LEAD
         {
@@ -126,12 +223,13 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
                     && duration.saturating_sub(origin.elapsed()) <= Duration::from_millis(300))));
         let with_video = needs_image();
         let (start, audio_from) = resume.take().unwrap_or_default();
-        let end = if !start.is_zero() && start >= duration {
+        let end = if !start.is_zero() && !duration.is_zero() && start >= duration {
             PassEnd::Finished { produced: true }
         } else if !with_video && !has_audio {
             wait_inactive(origin, duration, &needs_image, cancelled)
         } else {
-            with_autorelease_pool(|| match open(&asset, start, with_video) {
+            let opts = control.reader_options();
+            with_autorelease_pool(|| match open(&asset, start, with_video, opts) {
                 Some(pass) => run_pass(&pass, origin, audio_from, slot, control, cancelled, &needs_image, with_video),
                 None => PassEnd::Finished { produced: false },
             })
@@ -180,6 +278,9 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
+            if control.restart_requested.load(Ordering::Acquire) || control.seek_ms.load(Ordering::Acquire) >= 0 {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         // La vuelta empieza justo donde acaba la anterior; si ya vamos tarde, desde ahora.
@@ -210,9 +311,9 @@ fn wait_inactive(origin: Instant, duration: Duration, needs_image: &impl Fn() ->
 }
 
 /// Lector desde `start` (posición en el archivo), con imagen sólo si `with_video`.
-fn open(asset: &MediaAsset, start: Duration, with_video: bool) -> Option<Pass> {
+fn open(asset: &MediaAsset, start: Duration, with_video: bool, opts: MediaReaderOptions) -> Option<Pass> {
     // PCM float32 intercalado a 48 kHz estéreo: el formato del mezclador.
-    match asset.reader(start, with_video, SAMPLE_RATE, CHANNELS as u32) {
+    match asset.reader_with_options(start, with_video, SAMPLE_RATE, CHANNELS as u32, opts) {
         Ok(pass) => Some(pass),
         Err(error) => {
             log::warn!("{error}");
@@ -244,9 +345,17 @@ fn run_pass(
     let mut produced = false;
     let frame_secs = 1.0 / SAMPLE_RATE as f64;
     while !cancelled.load(Ordering::Relaxed) {
+        let elapsed_now = origin.elapsed();
+        control.position_ms.store(elapsed_now.as_millis() as u64, Ordering::Relaxed);
+        if control.is_paused()
+            || control.restart_requested.load(Ordering::Acquire)
+            || control.seek_ms.load(Ordering::Acquire) >= 0
+        {
+            control.audio.clear();
+            return PassEnd::Switch { at: elapsed_now, audio_at: audio_at.max(elapsed_now) };
+        }
         if needs_image() != with_video {
-            let at = origin.elapsed();
-            return PassEnd::Switch { at, audio_at: audio_at.max(at) };
+            return PassEnd::Switch { at: elapsed_now, audio_at: audio_at.max(elapsed_now) };
         }
         // Un pool por vuelta: lo que AVFoundation autolibera al leer muestras se
         // suelta enseguida y no se acumula durante toda la pasada (vídeos largos).
@@ -308,7 +417,7 @@ fn run_pass(
                     && let Some(image) = sample.into_image()
                     && let Some(when) = origin.checked_add(time)
                 {
-                    slot.schedule(when, image.into());
+                    slot.schedule(when, super::sys::into_pixel_buffer(image));
                     produced = true;
                 }
                 if Instant::now() >= video_budget {
@@ -419,5 +528,54 @@ mod tests {
 
         assert!(saw_video, "VideoPlayer did not deliver any video frames to FrameSlot");
         assert!(saw_audio, "VideoPlayer did not deliver audible PCM to AudioInput (peak={peak_l})");
+    }
+
+    #[test]
+    fn video_player_decodes_audio_only_wav_without_video_track() {
+        let path = std::env::temp_dir().join(format!("streamo_engine_audio_only_test_{}.wav", std::process::id()));
+        let path_str = path.to_string_lossy().to_string();
+
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.6",
+                &path_str,
+            ])
+            .status();
+
+        let Ok(status) = status else { return };
+        assert!(status.success(), "ffmpeg failed to create synthetic WAV");
+
+        let slot = Arc::new(FrameSlot::default());
+        let control = Arc::new(VideoControl::default());
+        control.looping.store(false, Ordering::Relaxed);
+        let mixer = super::super::audio::Mixer::start();
+        mixer.add_input(&control.audio);
+        let active = Arc::new(AtomicBool::new(true));
+
+        let player = VideoPlayer::start(&path_str, slot, control.clone(), active, 30);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_audio = false;
+        while Instant::now() < deadline && !saw_audio {
+            if control.audio.is_live() {
+                let (l, r) = control.audio.take_peak();
+                if l.max(r) > 0.01 {
+                    saw_audio = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        drop(player);
+        mixer.shutdown();
+        let _ = std::fs::remove_file(&path);
+        assert!(saw_audio, "VideoPlayer did not deliver audible PCM for audio-only WAV");
     }
 }

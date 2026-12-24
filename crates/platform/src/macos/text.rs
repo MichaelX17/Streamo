@@ -1,7 +1,12 @@
 //! Texto de AppKit (cadenas con atributos y fuentes) y de Core Text.
 
 pub use crate::cg::{Bitmap, decode_image};
-pub use crate::raster::{FontDesign, FontSpec, FontWeight, Point, Rect};
+pub use crate::raster::{FontDesign, FontSpec, FontWeight, Point, Rect, RichTextSpec, TextAlign};
+
+/// Lista las familias tipográficas del sistema (respaldo básico en macOS).
+pub fn list_system_fonts() -> Vec<String> {
+    vec!["SF Pro".into(), "Helvetica Neue".into(), "Menlo".into(), "Georgia".into()]
+}
 
 use crate::cf::{as_cfdict, dict, nsdict};
 use crate::consts::{

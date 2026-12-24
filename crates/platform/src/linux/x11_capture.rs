@@ -11,16 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, MapState};
 use x11rb::rust_connection::RustConnection;
 
 fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
     conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
 }
 
-fn get_string_prop(conn: &RustConnection, win: u32, atom: u32) -> Option<String> {
+fn get_string_prop_typed(conn: &RustConnection, win: u32, atom: u32, prop_type: u32) -> Option<String> {
     let reply = conn
-        .get_property(false, win, atom, AtomEnum::ANY, 0, 1024)
+        .get_property(false, win, atom, prop_type, 0, 1024)
         .ok()?
         .reply()
         .ok()?;
@@ -30,6 +30,10 @@ fn get_string_prop(conn: &RustConnection, win: u32, atom: u32) -> Option<String>
     let text = String::from_utf8_lossy(&reply.value);
     let first = text.split('\0').next().unwrap_or("").trim();
     (!first.is_empty()).then(|| first.to_string())
+}
+
+fn get_string_prop(conn: &RustConnection, win: u32, atom: u32) -> Option<String> {
+    get_string_prop_typed(conn, win, atom, AtomEnum::ANY.into())
 }
 
 fn get_wm_class(conn: &RustConnection, win: u32) -> Option<String> {
@@ -71,20 +75,28 @@ pub(crate) fn list_x11_windows() -> Vec<Window> {
     let Some(screen) = conn.setup().roots.get(screen_num) else {
         return Vec::new();
     };
-    let Some(client_list) = intern(&conn, b"_NET_CLIENT_LIST") else {
-        return Vec::new();
-    };
+    let client_list_stacking = intern(&conn, b"_NET_CLIENT_LIST_STACKING");
+    let client_list = intern(&conn, b"_NET_CLIENT_LIST");
+    let utf8_string = intern(&conn, b"UTF8_STRING");
     let net_wm_name = intern(&conn, b"_NET_WM_NAME");
     let net_wm_pid = intern(&conn, b"_NET_WM_PID");
-    let Ok(Ok(reply)) = conn
-        .get_property(false, screen.root, client_list, AtomEnum::WINDOW, 0, 4096)
-        .map(|cookie| cookie.reply())
-    else {
+
+    let mut ids: Vec<u32> = Vec::new();
+    for list_atom in [client_list_stacking, client_list].into_iter().flatten() {
+        if let Ok(Ok(reply)) = conn
+            .get_property(false, screen.root, list_atom, AtomEnum::WINDOW, 0, 4096)
+            .map(|cookie| cookie.reply())
+            && let Some(iter) = reply.value32()
+        {
+            ids = iter.collect();
+            if !ids.is_empty() {
+                break;
+            }
+        }
+    }
+    if ids.is_empty() {
         return Vec::new();
-    };
-    let Some(ids) = reply.value32() else {
-        return Vec::new();
-    };
+    }
 
     let own_pid = std::process::id();
     let mut windows = Vec::new();
@@ -94,14 +106,23 @@ pub(crate) fn list_x11_windows() -> Vec<Window> {
         {
             continue;
         }
+        if let Ok(Ok(attrs)) = conn.get_window_attributes(wid).map(|c| c.reply())
+            && attrs.map_state != MapState::VIEWABLE
+        {
+            continue;
+        }
         let Ok(Ok(geom)) = conn.get_geometry(wid).map(|c| c.reply()) else {
             continue;
         };
-        if geom.width < 120 || geom.height < 80 {
+        if geom.width < 32 || geom.height < 32 {
             continue;
         }
         let title = net_wm_name
-            .and_then(|atom| get_string_prop(&conn, wid, atom))
+            .and_then(|atom| {
+                utf8_string
+                    .and_then(|utf8| get_string_prop_typed(&conn, wid, atom, utf8))
+                    .or_else(|| get_string_prop(&conn, wid, atom))
+            })
             .or_else(|| get_string_prop(&conn, wid, AtomEnum::WM_NAME.into()))
             .unwrap_or_default();
         if title.is_empty() {

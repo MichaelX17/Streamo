@@ -143,11 +143,14 @@ impl PlaneMut<'_> {
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) mod cpu {
     use super::{ColorMatrix, PixelFormat, Plane, PlaneMut};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, Weak};
 
     const MAX_DIM: u32 = 16_384;
     const ROW_ALIGNMENT: usize = 64;
-    const MAX_POOLED_BUFFERS: usize = 16;
+    /// Máximo de buffers ociosos por pool (3 buffers bastan para doble búfer + escritor asíncrono).
+    const MAX_POOLED_BUFFERS: usize = 3;
+    static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
     #[derive(Clone, Copy, Debug)]
     struct PlaneLayout {
@@ -199,6 +202,8 @@ pub(crate) mod cpu {
         data: Option<Vec<u8>>,
         layout: BufferLayout,
         matrix: ColorMatrix,
+        opaque: bool,
+        frame_id: u64,
         pool: Option<Weak<Mutex<Vec<Vec<u8>>>>>,
     }
 
@@ -277,8 +282,52 @@ pub(crate) mod cpu {
             false
         }
 
+        pub(crate) fn is_opaque(&self) -> bool {
+            self.storage.opaque
+        }
+
+        pub(crate) fn frame_id(&self) -> u64 {
+            self.storage.frame_id
+        }
+
         pub(crate) fn lock_read(&self) -> Option<CpuReadLock<'_>> {
             Some(CpuReadLock { storage: &self.storage })
+        }
+
+        /// Transfiere sin copia el `Vec<u8>` subyacente cuando este `CpuFrame` es dueño único
+        /// (`Arc::strong_count == 1`), tiene formato `Bgra8` y no tiene relleno de stride.
+        pub(crate) fn into_tight_bgra_vec(self) -> Result<(u32, u32, Vec<u8>), Self> {
+            if self.storage.layout.format != PixelFormat::Bgra8 {
+                return Err(self);
+            }
+            let Some(p0) = self.storage.layout.planes[0] else {
+                return Err(self);
+            };
+            let Some(row_bytes) = p0.width.checked_mul(4) else {
+                return Err(self);
+            };
+            let Some(total_bytes) = row_bytes.checked_mul(p0.height) else {
+                return Err(self);
+            };
+            let (Ok(w), Ok(h)) = (u32::try_from(p0.width), u32::try_from(p0.height)) else {
+                return Err(self);
+            };
+            if w == 0 || h == 0 || p0.offset != 0 || p0.stride != row_bytes || p0.len != total_bytes {
+                return Err(self);
+            }
+            match Arc::try_unwrap(self.storage) {
+                Ok(mut storage) => match storage.data.take() {
+                    Some(mut vec) if vec.len() >= total_bytes => {
+                        vec.truncate(total_bytes);
+                        Ok((w, h, vec))
+                    }
+                    other => {
+                        storage.data = other;
+                        Err(Self { storage: Arc::new(storage) })
+                    }
+                },
+                Err(storage) => Err(Self { storage }),
+            }
         }
     }
 
@@ -303,7 +352,9 @@ pub(crate) mod cpu {
         pub(crate) fn new(width: u32, height: u32, format: PixelFormat, matrix: ColorMatrix) -> Option<Self> {
             let layout = BufferLayout::compute(width, height, format)?;
             let data = vec![0u8; layout.total_bytes];
-            Some(Self { storage: Storage { data: Some(data), layout, matrix, pool: None } })
+            Some(Self {
+                storage: Storage { data: Some(data), layout, matrix, opaque: false, frame_id: 0, pool: None },
+            })
         }
 
         pub(crate) fn width(&self) -> usize {
@@ -322,11 +373,16 @@ pub(crate) mod cpu {
             self.storage.matrix
         }
 
+        pub(crate) fn set_opaque(&mut self, opaque: bool) {
+            self.storage.opaque = opaque;
+        }
+
         pub(crate) fn lock(&mut self) -> Option<CpuWriteLock<'_>> {
             Some(CpuWriteLock { storage: &mut self.storage })
         }
 
-        pub(crate) fn into_shared(self) -> CpuFrame {
+        pub(crate) fn into_shared(mut self) -> CpuFrame {
+            self.storage.frame_id = NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed);
             CpuFrame { storage: Arc::new(self.storage) }
         }
     }
@@ -403,6 +459,8 @@ pub(crate) mod cpu {
                     data: buf,
                     layout: self.layout,
                     matrix: self.matrix,
+                    opaque: false,
+                    frame_id: 0,
                     pool: Some(Arc::downgrade(&self.free)),
                 },
             })
@@ -452,6 +510,14 @@ mod backend {
             self.0.is_p3()
         }
 
+        pub(super) fn is_opaque(&self) -> bool {
+            false
+        }
+
+        pub(super) fn frame_id(&self) -> u64 {
+            0
+        }
+
         pub(super) fn lock_read(&self) -> Option<BackendReadLock<'_>> {
             self.0.lock_read().map(BackendReadLock)
         }
@@ -492,6 +558,8 @@ mod backend {
         pub(super) fn color_matrix(&self) -> ColorMatrix {
             self.matrix
         }
+
+        pub(super) fn set_opaque(&mut self, _opaque: bool) {}
 
         pub(super) fn lock(&mut self) -> Option<BackendWriteLock<'_>> {
             self.inner.lock().map(BackendWriteLock)
@@ -604,9 +672,40 @@ impl FrameBuffer {
         self.0.is_p3()
     }
 
+    /// True si el formato original no tiene canal alfa útil (p. ej. `BGRx` de PipeWire)
+    /// y la GPU debe tratar el alfa como `1.0` sin reescribir píxeles en CPU.
+    pub fn is_opaque(&self) -> bool {
+        self.0.is_opaque()
+    }
+
+    /// Identificador monotónico único asignado al congelar el fotograma (0 en backends sin ID).
+    /// Permite a `wgpu` omitir `queue.write_texture` cuando el mismo fotograma se compone varias veces.
+    pub fn frame_id(&self) -> u64 {
+        self.0.frame_id()
+    }
+
     /// Bloquea el buffer para lectura desde la CPU.
     pub fn lock_read(&self) -> Option<ReadLock<'_>> {
         self.0.lock_read().map(ReadLock)
+    }
+
+    /// Transfiere sin copia el `Vec<u8>` BGRA8 contiguo cuando este `FrameBuffer` es el único
+    /// propietario (`Arc::strong_count == 1`) y su stride coincide con `width * 4`.
+    #[cfg(not(target_os = "macos"))]
+    pub fn into_tight_bgra_vec(self) -> Result<(u32, u32, Vec<u8>), Self> {
+        self.0.into_tight_bgra_vec().map_err(Self)
+    }
+
+    /// Envuelve un fotograma Linux `DMA-BUF` en VRAM sin copia en CPU.
+    #[cfg(target_os = "linux")]
+    pub fn from_dmabuf(handle: crate::linux::dmabuf::DmaBufHandle) -> Self {
+        Self(backend::BackendFrame::from_dmabuf(handle))
+    }
+
+    /// Devuelve el handle `DMA-BUF` subyacente si este fotograma reside en VRAM (zero-copy).
+    #[cfg(target_os = "linux")]
+    pub fn dmabuf(&self) -> Option<&crate::linux::dmabuf::DmaBufHandle> {
+        self.0.dmabuf()
     }
 
     /// Envuelve un `cv::PixelBuffer` existente sin copiar.
@@ -682,6 +781,11 @@ impl FrameBufferMut {
 
     pub fn color_matrix(&self) -> ColorMatrix {
         self.0.color_matrix()
+    }
+
+    /// Marca el fotograma como totalmente opaco (`BGRx`), evitando reescribir el canal alfa en CPU.
+    pub fn set_opaque(&mut self, opaque: bool) {
+        self.0.set_opaque(opaque);
     }
 
     /// Bloquea el buffer para escritura desde la CPU.

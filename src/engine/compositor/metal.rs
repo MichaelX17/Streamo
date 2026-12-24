@@ -254,11 +254,23 @@ fragment float4 layer_fragment(VertexOut in [[stage_in]],
         alpha = opacity;
     }
 
-    // Quitar el fondo: la máscara de Vision deja sólo a la persona.
-    if (u.fx.y == 1) {
+    // Quitar el fondo: la máscara de Vision deja sólo a la persona (en LumaWipe `person` es el mapa luma).
+    if (u.fx.y == 1 && u.fx.x != 3) {
         float m = matte(person, smp, in.uv);
         rgb *= m;
         alpha *= m;
+    }
+
+    // Barrido por luminancia (Luma Wipe).
+    if (u.fx.x == 3) {
+        float luma_val = (u.fx.y == 1)
+            ? person.sample(smp, in.local).r
+            : saturate((in.local.x + in.local.y) * 0.5);
+        float soft = max(u.shape.y, 0.01);
+        float edge = u.shape.x * (1.0 + soft);
+        float w = 1.0 - smoothstep(edge - soft, edge, luma_val);
+        rgb *= w;
+        alpha *= w;
     }
 
     // Máscara redondeada o circular y borde (antialias de 1 px).
@@ -372,6 +384,7 @@ fn evict_hidden(cache: &mut HashMap<u64, Vec<CachedImage>>, budget: u64) {
 #[derive(PartialEq)]
 enum ImageDetail {
     Static,
+    RichText(u64),
     Countdown { seconds: u64, finished: bool },
     Chat(std::sync::Arc<ChatHighlight>, f32),
     TwitchAlert(std::sync::Arc<TwitchAlert>, f32),
@@ -725,6 +738,9 @@ impl Compositor {
         self.seen_loaded_seq = self.cache.borrow().loaded_seq;
         self.chat_rect = None;
         let mut layers = std::mem::take(&mut self.spare_layers);
+        if !scene.visible {
+            return layers;
+        }
         layers.reserve(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
@@ -761,10 +777,61 @@ impl Compositor {
                     self.file_image(source, path).map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Text { text, size, rgb } => {
-                    self.cached(source, ImageDetail::Static, |this| {
-                        appkit_text(|| this.rasterize_card_pooled(&text_card(text, *size, *rgb)?))
-                    })
-                    .map(|image| (LayerFrame::Raster(image), None))
+                    let style = &source.text_style;
+                    if style.is_default() {
+                        self.cached(source, ImageDetail::Static, |this| {
+                            appkit_text(|| this.rasterize_card_pooled(&text_card(text, *size, *rgb)?))
+                        })
+                        .map(|image| (LayerFrame::Raster(image), None))
+                    } else {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        style.font_family.hash(&mut hasher);
+                        style.bold.hash(&mut hasher);
+                        style.italic.hash(&mut hasher);
+                        style.align.hash(&mut hasher);
+                        style.word_wrap.hash(&mut hasher);
+                        style.wrap_width.hash(&mut hasher);
+                        style.outline.hash(&mut hasher);
+                        style.outline_size.to_bits().hash(&mut hasher);
+                        style.outline_rgb.hash(&mut hasher);
+                        style.drop_shadow.hash(&mut hasher);
+                        style.shadow_offset_x.to_bits().hash(&mut hasher);
+                        style.shadow_offset_y.to_bits().hash(&mut hasher);
+                        style.shadow_rgb.hash(&mut hasher);
+                        style.read_from_file.hash(&mut hasher);
+                        style.file_path.hash(&mut hasher);
+                        let file_mtime = if style.read_from_file {
+                            style
+                                .file_path
+                                .as_deref()
+                                .and_then(|p| std::fs::metadata(p).ok())
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        file_mtime.hash(&mut hasher);
+                        let key = hasher.finish();
+                        let style_owned = style.clone();
+                        self.cached(source, ImageDetail::RichText(key), |this| {
+                            let resolved_text = if style_owned.read_from_file {
+                                style_owned
+                                    .file_path
+                                    .as_deref()
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                    .unwrap_or_else(|| text.clone())
+                            } else {
+                                text.clone()
+                            };
+                            appkit_text(|| {
+                                this.rasterize_card_pooled(&text_card_styled(&resolved_text, *size, *rgb, &style_owned)?)
+                            })
+                        })
+                        .map(|image| (LayerFrame::Raster(image), None))
+                    }
                 }
                 SourceKind::Countdown(countdown) => {
                     let detail = ImageDetail::Countdown {
@@ -782,11 +849,14 @@ impl Compositor {
                     self.compose_chat(source, style, &mut layers);
                     continue;
                 }
+                SourceKind::AudioSource(_) | SourceKind::Scene { .. } => continue,
                 SourceKind::Display { .. }
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => frame_for(index).map(|s| (LayerFrame::Live(s.frame, Some(s.stamp)), s.person)),
+                | SourceKind::Browser(_)
+                | SourceKind::ImageSlideShow(_)
+                | SourceKind::ObsPlugin(_) => frame_for(index).map(|s| (LayerFrame::Live(s.frame, Some(s.stamp)), s.person)),
             };
             let Some((frame, person)) = frame else { continue };
             let (iw, ih) = (frame.buffer().width() as f32, frame.buffer().height() as f32);
@@ -827,7 +897,7 @@ impl Compositor {
                     h: sh,
                     opacity: source.opacity,
                     region,
-                    fx: LayerFx { person: person.clone(), shape: Some(shape), shadow: Some((blur, 0.5)), fade: None },
+                    fx: LayerFx { person: person.clone(), shape: Some(shape), shadow: Some((blur, 0.5)), fade: None, luma_wipe: None },
                 });
             }
             let shaped = effects.mask != Mask::None || border > 0.0;
@@ -839,7 +909,7 @@ impl Compositor {
                 h,
                 opacity: source.opacity,
                 region,
-                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None, fade: None },
+                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None, fade: None, luma_wipe: None },
             });
         }
         // Con la animación acabada, esto ya es su estado final.
@@ -1150,11 +1220,11 @@ impl Compositor {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &super::TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-        let pending = self.submit_transition(first, second, opacity, target, preview_size)?;
+        let pending = self.submit_transition(first, second, effect, target, preview_size)?;
         self.complete_render(pending)
     }
 
@@ -1162,7 +1232,7 @@ impl Compositor {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &super::TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
@@ -1188,13 +1258,13 @@ impl Compositor {
             },
             None => None,
         };
-        let mut layers = arrayvec::ArrayVec::<Layer, 2>::new();
         let format = target.format();
-        let first_opacity = if second_frame.is_some() { 1.0 } else { opacity };
-        layers.push(self.full_canvas_layer(LayerContent::Rendered(first_planes, format), first_opacity));
-        if let Some((_, planes)) = &second_frame {
-            layers.push(self.full_canvas_layer(LayerContent::Rendered(planes.clone(), format), opacity));
-        }
+        let layers = super::build_transition_layers(
+            LayerContent::Rendered(first_planes, format),
+            second_frame.as_ref().map(|(_, planes)| LayerContent::Rendered(planes.clone(), format)),
+            self.canvas,
+            effect,
+        );
         self.commit_frame(&layers, target, preview_size, command)
     }
 
@@ -1401,6 +1471,11 @@ impl Compositor {
                 uniforms.shape[0] = clear;
                 uniforms.shape[1] = (opaque - clear).recip();
             }
+            if let Some((progress, softness)) = layer.fx.luma_wipe {
+                uniforms.fx[0] = 3;
+                uniforms.shape[0] = progress;
+                uniforms.shape[1] = softness;
+            }
             if let Some((blur, alpha)) = layer.fx.shadow {
                 uniforms.fx[2] = 1;
                 uniforms.quad[2] = blur * k;
@@ -1568,11 +1643,11 @@ impl CompositorBackend for Compositor {
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
-        opacity: f32,
+        effect: &super::TransitionEffect,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<Self::Pending> {
-        Compositor::submit_transition(self, first, second, opacity, target, preview_size)
+        Compositor::submit_transition(self, first, second, effect, target, preview_size)
     }
 
     fn complete_render(&mut self, pending: Self::Pending) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
@@ -1923,6 +1998,12 @@ fn line_block(text: &str, font: &LineFont, rgb: u32) -> Option<TextBlock> {
 
 fn text_card(text: &str, size: f32, rgb: u32) -> Option<Card> {
     let font = NSFont::boldSystemFontOfSize(size.clamp(4.0, 2000.0) as f64);
+    text_block(text, &font, rgb).map(Card::text)
+}
+
+fn text_card_styled(text: &str, size: f32, rgb: u32, style: &crate::config::TextStyleConfig) -> Option<Card> {
+    let weight = if style.bold { platform::text::FontWeight::Bold } else { platform::text::FontWeight::Regular };
+    let font = platform::text::system_font(size.clamp(4.0, 2000.0) as f64, weight, platform::text::FontDesign::System);
     text_block(text, &font, rgb).map(Card::text)
 }
 
@@ -2878,7 +2959,7 @@ mod preview_tests {
                 let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
                 comp.set_canvas(w as u32, h as u32);
                 let mut scene = Scene::new("Líneas");
-                let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None }, (w as u32, h as u32));
+                let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None, restore_token: None }, (w as u32, h as u32));
                 source.set_rect((0.0, 0.0, w as f32, sh as f32 / factor as f32));
                 scene.sources.push(source);
                 let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None, stamp: 1 }));
@@ -2938,7 +3019,7 @@ mod preview_tests {
                         layers.push(comp.full_layer(buffer, opacity));
                     }
                     let (expected, scaled) = comp.render_frame(&layers, target, preview).unwrap();
-                    let (actual, actual_scaled) = comp.render_transition(&first, second, opacity, target, preview).unwrap();
+                    let (actual, actual_scaled) = comp.render_transition(&first, second, &super::TransitionEffect::Fade { opacity }, target, preview).unwrap();
                     assert!(nv12_pixels(&actual) == nv12_pixels(&expected), "target {target:?}, crossfade {}", second.is_some());
                     assert_eq!(actual_scaled.as_ref().map(nv12_pixels), scaled.as_ref().map(nv12_pixels));
                 }

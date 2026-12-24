@@ -964,8 +964,8 @@ mod tests {
         let colr = moov.windows(4).position(|tag| tag == b"colr").unwrap();
         assert_eq!(&moov[colr + 4..colr + 15], &[b'n', b'c', b'l', b'x', 0, 1, 0, 13, 0, 1, 0]);
         let stts = moov.windows(4).rposition(|tag| tag == b"stts").unwrap();
-        let runs: Vec<_> = moov[stts + 8..stts + 36].chunks_exact(4)
-            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap())).collect();
+        let runs: Vec<_> = moov[stts + 8..stts + 36].as_chunks::<4>().0.iter()
+            .map(|bytes| u32::from_be_bytes(*bytes)).collect();
         assert_eq!(runs, [3, 2, 1024, 1, 7552, 2, 1024]);
         let edit = moov.windows(4).position(|tag| tag == b"elst").unwrap();
         assert_eq!(&moov[edit + 8..edit + 20], &[0, 0, 0, 2, 0, 0, 0, 15, 255, 255, 255, 255]);
@@ -1133,7 +1133,7 @@ mod tests {
         use crate::engine::sys::{FrameBufferPool, FrameColorMatrix, PixelBuffer, PixelFormat};
         use crate::engine::video_encoder::{VideoEncoder, VideoEncoderConfig};
         let pool = FrameBufferPool::new(320, 180, PixelFormat::Nv12, FrameColorMatrix::Bt709Video).unwrap();
-        let frame: PixelBuffer = pool.next().unwrap().into();
+        let frame: PixelBuffer = crate::engine::sys::into_pixel_buffer(pool.next().unwrap());
         let mut packets = Vec::new();
         for (profile, from) in [(H264Profile::Main, 0u64), (H264Profile::High, 30)] {
             let cfg = VideoEncoderConfig {

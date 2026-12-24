@@ -12,16 +12,18 @@ use std::time::{Duration, Instant};
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    AvCapture, ScreenCapture, default_microphone, display_names, list_cameras, list_microphones,
-    list_shareable, main_display_id, request_screen_permission, screen_permission,
+    AvCapture, ExtraAudioCapture, ScreenCapture, clear_portal_restore_token, default_microphone, display_names,
+    list_cameras, list_microphones, list_shareable, main_display_id, request_screen_permission,
+    screen_permission, set_portal_restore_token, uses_portal_window_picker,
 };
 
 #[cfg(not(target_os = "macos"))]
 mod native;
 #[cfg(not(target_os = "macos"))]
 pub use native::{
-    AvCapture, ScreenCapture, default_microphone, display_names, list_cameras, list_microphones,
-    list_shareable, main_display_id, request_screen_permission, screen_permission,
+    AvCapture, ExtraAudioCapture, ScreenCapture, clear_portal_restore_token, default_microphone, display_names,
+    list_cameras, list_microphones, list_shareable, main_display_id, request_screen_permission,
+    screen_permission, set_portal_restore_token, uses_portal_window_picker,
 };
 
 // ---------- Utilidades y tipos compartidos entre plataformas ----------

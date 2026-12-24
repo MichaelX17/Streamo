@@ -310,19 +310,27 @@ pub fn extract_nv12_tight(frame: &FrameBuffer, dst_w: u32, dst_h: u32, out: &mut
             };
             let (y_dst, uv_dst) = out.split_at_mut(y_size);
             if sw == dw && sh == dh {
-                for row in 0..dh {
-                    let src = y_plane.row(row, dw);
-                    if src.len() < dw {
-                        return false;
+                if y_plane.stride == dw && y_plane.data.len() >= y_size {
+                    y_dst.copy_from_slice(&y_plane.data[..y_size]);
+                } else {
+                    for row in 0..dh {
+                        let src = y_plane.row(row, dw);
+                        if src.len() < dw {
+                            return false;
+                        }
+                        y_dst[row * dw..(row + 1) * dw].copy_from_slice(src);
                     }
-                    y_dst[row * dw..(row + 1) * dw].copy_from_slice(src);
                 }
-                for row in 0..(dh / 2) {
-                    let src = uv_plane.row(row, dw);
-                    if src.len() < dw {
-                        return false;
+                if uv_plane.stride == dw && uv_plane.data.len() >= uv_size {
+                    uv_dst.copy_from_slice(&uv_plane.data[..uv_size]);
+                } else {
+                    for row in 0..(dh / 2) {
+                        let src = uv_plane.row(row, dw);
+                        if src.len() < dw {
+                            return false;
+                        }
+                        uv_dst[row * dw..(row + 1) * dw].copy_from_slice(src);
                     }
-                    uv_dst[row * dw..(row + 1) * dw].copy_from_slice(src);
                 }
             } else {
                 for dy in 0..dh {

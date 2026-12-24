@@ -195,6 +195,34 @@ fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     Ok(parse_ffprobe_output(&stdout))
 }
 
+/// Devuelve `true` si `path` es una URL de stream de red (RTMP, HLS, RTSP, HTTP, SRT, UDP, TCP).
+pub fn is_network_url(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtsps://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("srt://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("tcp://")
+        || lower.starts_with("mms://")
+}
+
+/// Opciones de lectura de `MediaReader` (velocidad, decodificación hardware).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaReaderOptions {
+    pub speed_percent: u32,
+    pub hw_decode: bool,
+}
+
+impl Default for MediaReaderOptions {
+    fn default() -> Self {
+        Self { speed_percent: 100, hw_decode: false }
+    }
+}
+
 /// Archivo audiovisual abierto mediante `ffprobe`/`ffmpeg`.
 pub struct MediaAsset {
     path: String,
@@ -242,6 +270,18 @@ impl MediaAsset {
     /// Abre una pasada de lectura desde `start`, con imagen si `with_video` y audio
     /// en PCM float32 intercalado a `audio_rate` Hz y `channels` canales.
     pub fn reader(&self, start: Duration, with_video: bool, audio_rate: u32, channels: u32) -> Result<MediaReader, String> {
+        self.reader_with_options(start, with_video, audio_rate, channels, MediaReaderOptions::default())
+    }
+
+    /// Abre una pasada de lectura con opciones avanzadas (velocidad y decodificación hardware).
+    pub fn reader_with_options(
+        &self,
+        start: Duration,
+        with_video: bool,
+        audio_rate: u32,
+        channels: u32,
+        opts: MediaReaderOptions,
+    ) -> Result<MediaReader, String> {
         if !(8_000..=384_000).contains(&audio_rate) || !(1..=32).contains(&channels) {
             return Err("Formato PCM fuera de rango".into());
         }
@@ -255,12 +295,12 @@ impl MediaAsset {
         }
 
         let video = if want_video {
-            Some(spawn_video_stream(&self.path, &self.probe, start)?)
+            Some(spawn_video_stream(&self.path, &self.probe, start, opts)?)
         } else {
             None
         };
         let audio = if want_audio {
-            match spawn_audio_stream(&self.path, start, audio_rate, channels) {
+            match spawn_audio_stream(&self.path, start, audio_rate, channels, opts) {
                 Ok(stream) => Some(stream),
                 Err(err) => {
                     if let Some(mut v) = video {
@@ -513,7 +553,40 @@ impl MediaReader {
     }
 }
 
-fn spawn_video_stream(path: &str, probe: &ProbeInfo, start: Duration) -> Result<VideoStream, String> {
+fn add_network_input_args(cmd: &mut Command, path: &str) {
+    let lower = path.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+    } else if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
+        cmd.args(["-rtsp_transport", "tcp"]);
+    }
+}
+
+fn atempo_filter_chain(speed_percent: u32) -> Option<String> {
+    let clamped = speed_percent.clamp(25, 400);
+    if clamped == 100 {
+        return None;
+    }
+    let mut factor = clamped as f64 / 100.0;
+    let mut parts = Vec::new();
+    while factor > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        factor /= 2.0;
+    }
+    while factor < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        factor /= 0.5;
+    }
+    parts.push(format!("atempo={factor:.4}"));
+    Some(parts.join(","))
+}
+
+fn spawn_video_stream(
+    path: &str,
+    probe: &ProbeInfo,
+    start: Duration,
+    opts: MediaReaderOptions,
+) -> Result<VideoStream, String> {
     let w = probe.video_width;
     let h = probe.video_height;
     let even = w.is_multiple_of(2) && h.is_multiple_of(2);
@@ -535,17 +608,28 @@ fn spawn_video_stream(path: &str, probe: &ProbeInfo, start: Duration) -> Result<
     let pool = FrameBufferPool::new(w, h, format, ColorMatrix::Bt709Video)
         .ok_or_else(|| format!("No se pudo crear el pool de vídeo {w}x{h}"))?;
 
+    let speed = opts.speed_percent.clamp(25, 400) as f64 / 100.0;
     let fps_arg = probe.fps_arg();
-    let vf = if format == PixelFormat::Nv12 {
-        format!("fps={fps_arg},scale=out_color_matrix=bt709:out_range=tv")
+    let speed_prefix = if opts.speed_percent != 100 && !is_network_url(path) {
+        format!("setpts=PTS/{speed:.4},")
     } else {
-        format!("fps={fps_arg}")
+        String::new()
+    };
+    let vf = if format == PixelFormat::Nv12 {
+        format!("{speed_prefix}fps={fps_arg},scale=out_color_matrix=bt709:out_range=tv")
+    } else {
+        format!("{speed_prefix}fps={fps_arg}")
     };
 
     let mut cmd = Command::new("ffmpeg");
     configure_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "fatal", "-nostdin"]);
-    if !start.is_zero() {
+    if opts.hw_decode {
+        cmd.args(["-hwaccel", "auto"]);
+    }
+    if is_network_url(path) {
+        add_network_input_args(&mut cmd, path);
+    } else if !start.is_zero() {
         cmd.args(["-ss", &format!("{:.6}", start.as_secs_f64())]);
     }
     cmd.args([
@@ -587,21 +671,28 @@ fn spawn_video_stream(path: &str, probe: &ProbeInfo, start: Duration) -> Result<
     })
 }
 
-fn spawn_audio_stream(path: &str, start: Duration, audio_rate: u32, channels: u32) -> Result<AudioStream, String> {
+fn spawn_audio_stream(
+    path: &str,
+    start: Duration,
+    audio_rate: u32,
+    channels: u32,
+    opts: MediaReaderOptions,
+) -> Result<AudioStream, String> {
     let mut cmd = Command::new("ffmpeg");
     configure_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "fatal", "-nostdin"]);
-    if !start.is_zero() {
+    if is_network_url(path) {
+        add_network_input_args(&mut cmd, path);
+    } else if !start.is_zero() {
         cmd.args(["-ss", &format!("{:.6}", start.as_secs_f64())]);
     }
+    cmd.args(["-i", path, "-map", "0:a:0", "-vn", "-sn", "-dn"]);
+    if !is_network_url(path)
+        && let Some(af) = atempo_filter_chain(opts.speed_percent)
+    {
+        cmd.args(["-af", &af]);
+    }
     cmd.args([
-        "-i",
-        path,
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
         "-f",
         "f32le",
         "-acodec",

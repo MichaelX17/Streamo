@@ -11,15 +11,25 @@ pub use crate::video_encode::{
     EncodedFrame, EncodedFrameCallback, VideoCodec, VideoEncoderParams, VideoProfile, VideoRateControl,
 };
 
-use crate::frame::FrameBuffer;
+use crate::frame::{FrameBuffer, PixelFormat};
 use crate::video_encode::{NaluPacker, extract_nv12_tight};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Capacidad de la cola acotada hacia el hilo escritor de `ffmpeg` (≈200 ms a 60 fps):
+/// absorbe micro-pausas del codificador/disco sin bloquear el hilo compositor.
+const WRITER_QUEUE_CAPACITY: usize = 12;
+/// Diferencia mínima de bitrate (%) para justificar reabrir `ffmpeg` en directo.
+const MINOR_BITRATE_THRESHOLD_PCT: u32 = 20;
+/// Intervalo mínimo entre reaperturas de `ffmpeg` por cambios fuertes de bitrate.
+const REOPEN_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FfmpegCodec {
@@ -92,14 +102,30 @@ fn available_ffmpeg_encoders() -> &'static str {
     })
 }
 
-fn first_vaapi_render_node() -> Option<String> {
-    for idx in 128..136 {
-        let path = format!("/dev/dri/renderD{idx}");
-        if Path::new(&path).exists() {
-            return Some(path);
-        }
+fn vaapi_render_nodes() -> Vec<String> {
+    (128..136)
+        .map(|idx| format!("/dev/dri/renderD{idx}"))
+        .filter(|path| Path::new(path).exists())
+        .collect()
+}
+
+fn probe_ffmpeg_hw_encoder(name: &str, vaapi_device: Option<&str>) -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if let Some(dev) = vaapi_device {
+        cmd.args(["-vaapi_device", dev]);
     }
-    None
+    // 256×256 cumple el ancho mínimo de hardware (p. ej. AMD Polaris `hevc_vaapi` exige ≥130 px).
+    cmd.args([
+        "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "256x256", "-r", "30", "-i", "/dev/zero",
+        "-frames:v", "1",
+    ]);
+    if vaapi_device.is_some() {
+        cmd.args(["-vf", "format=nv12,hwupload"]);
+    }
+    cmd.args(["-c:v", name, "-f", "null", "-"]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 fn probe_backend(codec: FfmpegCodec) -> Option<ResolvedBackend> {
@@ -118,29 +144,13 @@ fn probe_backend(codec: FfmpegCodec) -> Option<ResolvedBackend> {
         None
     } else if !codec.is_hardware() {
         Some(ResolvedBackend { codec, vaapi_device: None })
+    } else if codec.is_vaapi() {
+        vaapi_render_nodes()
+            .into_iter()
+            .find(|dev| probe_ffmpeg_hw_encoder(name, Some(dev)))
+            .map(|dev| ResolvedBackend { codec, vaapi_device: Some(dev) })
     } else {
-        let vaapi_device = if codec.is_vaapi() {
-            let dev = first_vaapi_render_node()?;
-            Some(dev)
-        } else {
-            None
-        };
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if let Some(ref dev) = vaapi_device {
-            cmd.args(["-vaapi_device", dev]);
-        }
-        cmd.args([
-            "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "128x128", "-r", "30", "-i", "/dev/zero",
-            "-frames:v", "1",
-        ]);
-        if vaapi_device.is_some() {
-            cmd.args(["-vf", "format=nv12,hwupload"]);
-        }
-        cmd.args(["-c:v", name, "-f", "null", "-"]);
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let ok = cmd.status().is_ok_and(|s| s.success());
-        ok.then_some(ResolvedBackend { codec, vaapi_device })
+        probe_ffmpeg_hw_encoder(name, None).then_some(ResolvedBackend { codec, vaapi_device: None })
     };
 
     if let Ok(mut guard) = cache.lock() {
@@ -186,18 +196,31 @@ fn select_backend(params: &VideoEncoderParams) -> Result<ResolvedBackend, i32> {
     Err(-1)
 }
 
+/// Frame enviado al hilo escritor de `ffmpeg`: `Direct` evita copiar 3,11 MB/frame cuando
+/// el `FrameBuffer` NV12 ya tiene `stride == width` (p. ej. 1280×720, 1920×1080, 2560×1440).
+enum WriterFrame {
+    Direct { frame: FrameBuffer, width: usize, height: usize },
+    Copied(Vec<u8>),
+}
+
 struct RunningProcess {
     child: Child,
-    stdin: Option<ChildStdin>,
+    writer_tx: Option<mpsc::SyncSender<(WriterFrame, i64)>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+    writer_abort: Arc<AtomicBool>,
+    writer_failed: Arc<AtomicBool>,
+    writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
-    pts_queue: Arc<Mutex<VecDeque<i64>>>,
     frames_in_proc: u64,
 }
 
 impl RunningProcess {
     fn stop_and_drain(mut self) {
-        // Cerrar stdin indica EOF a ffmpeg para que vacíe el último frame.
-        drop(self.stdin.take());
+        // Cerrar el canal indica al hilo escritor que vacíe los frames pendientes y cierre stdin (EOF).
+        drop(self.writer_tx.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -205,8 +228,12 @@ impl RunningProcess {
     }
 
     fn kill_immediately(mut self) {
-        drop(self.stdin.take());
+        self.writer_abort.store(true, Ordering::Release);
+        drop(self.writer_tx.take());
         let _ = self.child.kill();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -216,7 +243,7 @@ impl RunningProcess {
 
 struct EncoderState {
     proc: Option<RunningProcess>,
-    nv12_scratch: Vec<u8>,
+    last_reopen: Instant,
 }
 
 /// Codificador de vídeo nativo para Linux.
@@ -225,7 +252,7 @@ pub struct PlatformVideoEncoder {
     backend: ResolvedBackend,
     width: u32,
     height: u32,
-    gop_frames: u64,
+    active_bitrate_kbps: AtomicU32,
     bitrate_kbps: AtomicU32,
     needs_reopen: AtomicBool,
     invalidated: AtomicBool,
@@ -238,7 +265,6 @@ impl PlatformVideoEncoder {
         let width = (params.width & !1).max(2);
         let height = (params.height & !1).max(2);
         let fps = params.fps.clamp(1, 1000);
-        let gop_frames = u64::from(fps) * u64::from(params.keyframe_sec.clamp(1, 10));
         let backend = select_backend(params)?;
         let callback = Arc::new(callback);
         let bitrate = params.bitrate_kbps.clamp(100, 500_000);
@@ -258,14 +284,14 @@ impl PlatformVideoEncoder {
             backend,
             width,
             height,
-            gop_frames: gop_frames.max(1),
+            active_bitrate_kbps: AtomicU32::new(bitrate),
             bitrate_kbps: AtomicU32::new(bitrate),
             needs_reopen: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             callback,
             state: Mutex::new(EncoderState {
                 proc: Some(proc),
-                nv12_scratch: Vec::with_capacity((width as usize) * (height as usize) * 3 / 2),
+                last_reopen: Instant::now(),
             }),
         })
     }
@@ -275,37 +301,46 @@ impl PlatformVideoEncoder {
         Some(self.backend.codec.is_hardware())
     }
 
-    /// Actualiza el bitrate objetivo (se aplica al reabrir la sesión en el siguiente frame).
+    /// Actualiza el bitrate objetivo. Ignora ajustes menores (<20 %) y nunca
+    /// mata/reabre `ffmpeg` durante grabación local para evitar pausas de 200–600 ms.
     pub fn set_bitrate(&self, kbps: u32) -> bool {
         let clamped = kbps.clamp(100, 500_000);
-        let prev = self.bitrate_kbps.swap(clamped, Ordering::Relaxed);
-        if prev != clamped {
+        self.bitrate_kbps.store(clamped, Ordering::Relaxed);
+        if !self.params.real_time || self.params.quality.is_some() {
+            return true;
+        }
+        let active = self.active_bitrate_kbps.load(Ordering::Relaxed).max(1);
+        if clamped.abs_diff(active).saturating_mul(100) >= active.saturating_mul(MINOR_BITRATE_THRESHOLD_PCT) {
             self.needs_reopen.store(true, Ordering::Release);
         }
         true
     }
 
-    /// Codifica un `FrameBuffer` (NV12 o BGRA8) con marca temporal `pts_ms`.
+    /// Codifica un `FrameBuffer` (NV12 o BGRA8) con marca temporal `pts_ms` sin
+    /// bloquear el hilo llamador en escrituras a `stdin` de `ffmpeg`.
     pub fn encode_frame(
         &self,
         frame: &FrameBuffer,
         pts_ms: u64,
         _duration_ms: u64,
-        force_keyframe: bool,
+        _force_keyframe: bool,
     ) -> Result<(), i32> {
         if self.invalidated.load(Ordering::Acquire) {
             return Err(-12903);
         }
 
         let mut guard = self.state.lock().map_err(|_| -1)?;
-        if !extract_nv12_tight(frame, self.width, self.height, &mut guard.nv12_scratch) {
-            return Err(-50);
+        if guard.proc.as_ref().is_some_and(|p| p.writer_failed.load(Ordering::Acquire))
+            && let Some(dead) = guard.proc.take()
+        {
+            dead.kill_immediately();
         }
 
-        let out_of_schedule_keyframe = force_keyframe
-            && guard.proc.as_ref().is_some_and(|p| p.frames_in_proc > 0 && !p.frames_in_proc.is_multiple_of(self.gop_frames));
+        let should_reopen = guard.proc.is_none()
+            || (self.needs_reopen.load(Ordering::Acquire) && guard.last_reopen.elapsed() >= REOPEN_COOLDOWN);
 
-        if self.needs_reopen.swap(false, Ordering::AcqRel) || out_of_schedule_keyframe || guard.proc.is_none() {
+        if should_reopen {
+            self.needs_reopen.store(false, Ordering::Release);
             if let Some(old) = guard.proc.take() {
                 old.stop_and_drain();
             }
@@ -318,31 +353,67 @@ impl PlatformVideoEncoder {
                 kbps,
                 self.callback.clone(),
             )?);
+            self.active_bitrate_kbps.store(kbps, Ordering::Relaxed);
+            guard.last_reopen = Instant::now();
         }
 
-        let EncoderState { proc: proc_slot, nv12_scratch } = &mut *guard;
-        let Some(proc) = proc_slot.as_mut() else {
+        let frame_bytes = (self.width as usize) * (self.height as usize) * 3 / 2;
+        let Some(proc) = guard.proc.as_mut() else {
             return Err(-1);
         };
-        if let Ok(mut q) = proc.pts_queue.lock() {
-            q.push_back(pts_ms as i64);
-        }
-        let write_ok = if let Some(stdin) = proc.stdin.as_mut() {
-            stdin.write_all(nv12_scratch).is_ok()
-        } else {
-            false
-        };
-        if !write_ok {
-            if let Ok(mut q) = proc.pts_queue.lock() {
-                let _ = q.pop_back();
+        let can_direct = frame.known_pixel_format() == Some(PixelFormat::Nv12)
+            && frame.width() == self.width as usize
+            && frame.height() == self.height as usize
+            && frame.lock_read().is_some_and(|lock| {
+                let w = self.width as usize;
+                let h = self.height as usize;
+                lock.plane(0).is_some_and(|py| py.stride == w && py.data.len() >= w * h)
+                    && lock.plane(1).is_some_and(|pc| pc.stride == w && pc.data.len() >= w * (h / 2))
+            });
+        let payload = if can_direct {
+            WriterFrame::Direct {
+                frame: frame.clone(),
+                width: self.width as usize,
+                height: self.height as usize,
             }
-            if let Some(dead) = proc_slot.take() {
+        } else {
+            let mut nv12_buf = proc
+                .recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+            if !extract_nv12_tight(frame, self.width, self.height, &mut nv12_buf) {
+                return Err(-50);
+            }
+            WriterFrame::Copied(nv12_buf)
+        };
+
+        let Some(tx) = proc.writer_tx.clone() else {
+            if let Some(dead) = guard.proc.take() {
                 dead.kill_immediately();
             }
             return Err(-12911);
+        };
+        // Soltamos `self.state` antes del envío bloqueante para evitar deadlock con `flush()`/`invalidate()`.
+        drop(guard);
+
+        match tx.send((payload, pts_ms as i64)) {
+            Ok(()) => {
+                if let Ok(mut guard) = self.state.lock()
+                    && let Some(proc) = guard.proc.as_mut()
+                {
+                    proc.frames_in_proc = proc.frames_in_proc.saturating_add(1);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                if let Ok(mut guard) = self.state.lock()
+                    && let Some(dead) = guard.proc.take()
+                {
+                    dead.kill_immediately();
+                }
+                Err(-12911)
+            }
         }
-        proc.frames_in_proc = proc.frames_in_proc.saturating_add(1);
-        Ok(())
     }
 
     /// Vacía los frames pendientes esperando al hilo lector.
@@ -410,7 +481,9 @@ fn spawn_ffmpeg(
     ]);
 
     if backend.vaapi_device.is_some() {
-        cmd.args(["-vf", "format=nv12,hwupload"]);
+        // La entrada ya es `-pix_fmt nv12`: `-vf hwupload` sube directo a VA-API y `-threads 1`
+        // evita hilos trabajadores ociosos en el proceso hijo `ffmpeg`.
+        cmd.args(["-threads", "1", "-vf", "hwupload"]);
     }
 
     cmd.args(["-c:v", backend.codec.ffmpeg_name()]);
@@ -428,6 +501,8 @@ fn spawn_ffmpeg(
     }
 
     let kbps_str = format!("{bitrate_kbps}k");
+    let buf_2x_str = format!("{}k", (u64::from(bitrate_kbps) * 2).max(200));
+    let max_15x_str = format!("{}k", (u64::from(bitrate_kbps) * 3 / 2).max(100));
     match backend.codec {
         FfmpegCodec::Libx264 => {
             cmd.args(["-preset", if params.real_time { "veryfast" } else { "fast" }]);
@@ -440,12 +515,10 @@ fn spawn_ffmpeg(
                 cmd.args(["-crf", &crf.to_string()]);
                 cmd.args(["-x264-params", "repeat-headers=1:aud=1"]);
             } else if params.rate_control == VideoRateControl::Cbr {
-                cmd.args(["-b:v", &kbps_str, "-minrate", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &kbps_str]);
+                cmd.args(["-b:v", &kbps_str, "-minrate", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &buf_2x_str]);
                 cmd.args(["-x264-params", "nal-hrd=cbr:force-cfr=1:repeat-headers=1:aud=1"]);
             } else {
-                let max_k = format!("{}k", (u64::from(bitrate_kbps) * 3 / 2).max(100));
-                let buf_k = format!("{}k", (u64::from(bitrate_kbps) * 2).max(200));
-                cmd.args(["-b:v", &kbps_str, "-maxrate", &max_k, "-bufsize", &buf_k]);
+                cmd.args(["-b:v", &kbps_str, "-maxrate", &max_15x_str, "-bufsize", &buf_2x_str]);
                 cmd.args(["-x264-params", "repeat-headers=1:aud=1"]);
             }
         }
@@ -462,7 +535,7 @@ fn spawn_ffmpeg(
                 let crf = ((1.0 - q.clamp(0.1, 1.0)) * 30.0 + 16.0).round() as u32;
                 cmd.args(["-crf", &crf.to_string()]);
             } else {
-                cmd.args(["-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &kbps_str]);
+                cmd.args(["-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &buf_2x_str]);
             }
         }
         FfmpegCodec::H264Nvenc | FfmpegCodec::HevcNvenc => {
@@ -470,22 +543,38 @@ fn spawn_ffmpeg(
             if params.real_time {
                 cmd.args(["-tune", "ull", "-zerolatency", "1", "-delay", "0"]);
             }
-            if params.rate_control == VideoRateControl::Cbr && params.quality.is_none() {
-                cmd.args(["-rc", "cbr", "-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &kbps_str]);
+            if let Some(q) = params.quality {
+                let base = if hevc { 17.0 } else { 15.0 };
+                let qp = ((1.0 - q.clamp(0.1, 1.0)) * 30.0 + base).round() as u32;
+                cmd.args(["-rc", "constqp", "-qp", &qp.to_string()]);
+            } else if params.rate_control == VideoRateControl::Cbr {
+                cmd.args(["-rc", "cbr", "-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &buf_2x_str]);
             } else {
-                cmd.args(["-rc", "vbr", "-b:v", &kbps_str]);
+                cmd.args(["-rc", "vbr", "-b:v", &kbps_str, "-maxrate", &max_15x_str, "-bufsize", &buf_2x_str]);
             }
         }
         FfmpegCodec::H264Vaapi | FfmpegCodec::HevcVaapi => {
-            cmd.args(["-aud", "1", "-idr_interval", "0"]);
-            if params.rate_control == VideoRateControl::Cbr && params.quality.is_none() {
-                cmd.args(["-rc_mode", "CBR", "-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &kbps_str]);
+            // `-async_depth 4` maximiza el rendimiento en AMD `radeonsi` (Polaris/RDNA) e Intel VA-API.
+            cmd.args(["-aud", "1", "-idr_interval", "0", "-async_depth", "4"]);
+            if let Some(q) = params.quality {
+                // Grabación local con calidad constante (CQP, igual que OBS): evita tanto el colapso
+                // de VBR en H.264 Polaris a altos bitrates como archivos inflados de 90+ Mbps en HEVC.
+                let base = if hevc { 17.0 } else { 15.0 };
+                let qp = ((1.0 - q.clamp(0.1, 1.0)) * 30.0 + base).round() as u32;
+                cmd.args(["-rc_mode", "CQP", "-qp", &qp.to_string()]);
+            } else if params.rate_control == VideoRateControl::Cbr {
+                cmd.args(["-rc_mode", "CBR", "-b:v", &kbps_str, "-maxrate", &kbps_str, "-bufsize", &buf_2x_str]);
             } else {
-                cmd.args(["-b:v", &kbps_str]);
+                // Acota VBR H.264 VA-API a 60 Mbps para evitar desbordamientos del controlador de tasa Polaris VCE.
+                let eff_kbps = if !hevc { bitrate_kbps.min(60_000) } else { bitrate_kbps };
+                let eff_str = format!("{eff_kbps}k");
+                let eff_max = format!("{}k", (u64::from(eff_kbps) * 3 / 2).max(100));
+                let eff_buf = format!("{}k", (u64::from(eff_kbps) * 2).max(200));
+                cmd.args(["-rc_mode", "VBR", "-b:v", &eff_str, "-maxrate", &eff_max, "-bufsize", &eff_buf]);
             }
         }
         FfmpegCodec::H264Qsv | FfmpegCodec::HevcQsv | FfmpegCodec::Libopenh264 => {
-            cmd.args(["-b:v", &kbps_str]);
+            cmd.args(["-b:v", &kbps_str, "-bufsize", &buf_2x_str]);
         }
     }
 
@@ -512,17 +601,103 @@ fn spawn_ffmpeg(
 
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|_| -1)?;
-    let stdin = child.stdin.take().ok_or(-1)?;
-    let stdout = child.stdout.take().ok_or(-1)?;
+    let cleanup_child = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        cleanup_child(&mut child);
+        return Err(-1);
+    };
+    // Amplía el búfer del pipe a 1 MiB (best-effort) para reducir cambios de contexto en 1080p60.
+    // SAFETY: `stdin.as_raw_fd()` es un pipe válido recién creado; `F_SETPIPE_SZ` falla sin efecto si supera el límite del kernel.
+    let _ = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        cleanup_child(&mut child);
+        return Err(-1);
+    };
 
     let pts_queue = Arc::new(Mutex::new(VecDeque::<i64>::new()));
     let q_reader = pts_queue.clone();
-    let reader = std::thread::Builder::new()
+    let reader = match std::thread::Builder::new()
         .name("streamo-venc-read".into())
         .spawn(move || read_annex_b_stream(stdout, hevc, q_reader, callback))
-        .map_err(|_| -1)?;
+    {
+        Ok(t) => t,
+        Err(_) => {
+            drop(stdin);
+            cleanup_child(&mut child);
+            return Err(-1);
+        }
+    };
 
-    Ok(RunningProcess { child, stdin: Some(stdin), reader: Some(reader), pts_queue, frames_in_proc: 0 })
+    let (writer_tx, frame_rx) = mpsc::sync_channel::<(WriterFrame, i64)>(WRITER_QUEUE_CAPACITY);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+    let writer_abort = Arc::new(AtomicBool::new(false));
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let w_abort = writer_abort.clone();
+    let w_failed = writer_failed.clone();
+    let q_writer = pts_queue;
+    let writer = match std::thread::Builder::new()
+        .name("streamo-venc-write".into())
+        .spawn(move || {
+            for (payload, pts_ms) in frame_rx {
+                if w_abort.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut q) = q_writer.lock() {
+                    q.push_back(pts_ms);
+                }
+                let write_ok = match payload {
+                    WriterFrame::Direct { frame, width, height } => {
+                        if let Some(lock) = frame.lock_read()
+                            && let (Some(py), Some(pc)) = (lock.plane(0), lock.plane(1))
+                        {
+                            let y_len = width * height;
+                            let uv_len = width * (height / 2);
+                            stdin.write_all(&py.data[..y_len]).is_ok()
+                                && stdin.write_all(&pc.data[..uv_len]).is_ok()
+                        } else {
+                            false
+                        }
+                    }
+                    WriterFrame::Copied(buf) => {
+                        let ok = stdin.write_all(&buf).is_ok();
+                        if ok {
+                            let _ = recycle_tx.send(buf);
+                        }
+                        ok
+                    }
+                };
+                if !write_ok {
+                    if let Ok(mut q) = q_writer.lock() {
+                        let _ = q.pop_back();
+                    }
+                    w_failed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            drop(stdin);
+        }) {
+        Ok(t) => t,
+        Err(_) => {
+            cleanup_child(&mut child);
+            let _ = reader.join();
+            return Err(-1);
+        }
+    };
+
+    Ok(RunningProcess {
+        child,
+        writer_tx: Some(writer_tx),
+        recycle_rx,
+        writer_abort,
+        writer_failed,
+        writer: Some(writer),
+        reader: Some(reader),
+        frames_in_proc: 0,
+    })
 }
 
 /// Lee un flujo Annex-B delimitado por AUD (o por fronteras de unidad de acceso)
@@ -672,6 +847,88 @@ mod tests {
         assert_eq!(frames.len(), 10);
         assert!(frames[0].keyframe);
         assert!(frames[0].config.as_ref().is_some_and(|c| c.len() > 7 && c[0] == 1));
+        assert!(frames.iter().all(|f| !f.data.is_empty()));
+    }
+
+    #[test]
+    fn minor_bitrate_nudge_and_force_keyframe_do_not_respawn_ffmpeg() {
+        if available_ffmpeg_encoders().is_empty() {
+            return;
+        }
+        let params = VideoEncoderParams {
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 2000,
+            keyframe_sec: 2,
+            codec: VideoCodec::H264,
+            prefer_hardware: false,
+            allow_software_fallback: true,
+            profile: VideoProfile::High,
+            rate_control: VideoRateControl::Cbr,
+            real_time: true,
+            quality: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let encoder = PlatformVideoEncoder::new(&params, Box::new(move |res| {
+            let _ = tx.send(res);
+        }))
+        .expect("linux encoder init");
+        let initial_pid = encoder.state.lock().unwrap().proc.as_ref().unwrap().child.id();
+
+        let pool = FrameBufferPool::new(320, 180, PixelFormat::Nv12, ColorMatrix::Bt709Video).unwrap();
+        let frame = pool.next().unwrap();
+        // Ajuste menor (+10 %) y force_keyframe fuera de GOP no deben reiniciar ffmpeg.
+        encoder.set_bitrate(2200);
+        assert!(!encoder.needs_reopen.load(Ordering::Acquire));
+        for i in 0..6u64 {
+            encoder.encode_frame(&frame, i * 33, 33, i == 3).unwrap();
+        }
+        let after_pid = encoder.state.lock().unwrap().proc.as_ref().unwrap().child.id();
+        assert_eq!(initial_pid, after_pid, "ffmpeg no debe reiniciarse por ajustes menores ni force_keyframe");
+        drop(encoder);
+
+        let frames: Vec<EncodedFrame> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(frames.len(), 6);
+    }
+
+    #[test]
+    fn hardware_hevc_vaapi_encodes_if_available() {
+        if probe_backend(FfmpegCodec::HevcVaapi).is_none() {
+            return;
+        }
+        let params = VideoEncoderParams {
+            width: 320,
+            height: 180,
+            fps: 60,
+            bitrate_kbps: 6000,
+            keyframe_sec: 2,
+            codec: VideoCodec::Hevc,
+            prefer_hardware: true,
+            allow_software_fallback: false,
+            profile: VideoProfile::High,
+            rate_control: VideoRateControl::Abr,
+            real_time: false,
+            quality: Some(0.8),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let encoder = PlatformVideoEncoder::new(&params, Box::new(move |res| {
+            let _ = tx.send(res);
+        }))
+        .expect("hevc_vaapi init");
+        assert_eq!(encoder.hardware(), Some(true), "debe usar hardware hevc_vaapi, no libx265");
+
+        let pool = FrameBufferPool::new(320, 180, PixelFormat::Nv12, ColorMatrix::Bt709Video).unwrap();
+        let frame = pool.next().unwrap();
+        for i in 0..10u64 {
+            encoder.encode_frame(&frame, i * 16, 16, i == 0).unwrap();
+        }
+        drop(encoder);
+
+        let frames: Vec<EncodedFrame> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(frames.len(), 10, "hevc_vaapi debe entregar los 10 frames con hvcC");
+        assert!(frames[0].keyframe);
+        assert!(frames[0].config.as_ref().is_some_and(|c| c.len() > 20));
         assert!(frames.iter().all(|f| !f.data.is_empty()));
     }
 }

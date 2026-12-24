@@ -239,6 +239,162 @@ impl AudioCaptureStream {
         Self::start_inner(None, true, on_audio)
     }
 
+    /// Ejecuta la captura de audio del sistema de forma bloqueante en el hilo llamador hasta
+    /// que `stop_flag` sea `true` o el flujo se desconecte. Evita el hilo supervisor redundante.
+    pub fn run_system_audio_blocking(stop_flag: Arc<AtomicBool>, on_audio: AudioCallback) -> bool {
+        let running = AtomicBool::new(false);
+        Self::run_inner_blocking(None, true, &stop_flag, &running, None, on_audio)
+    }
+
+    fn run_inner_blocking(
+        wanted_id: Option<String>,
+        loopback: bool,
+        stop_flag: &AtomicBool,
+        running: &AtomicBool,
+        ready_tx: Option<mpsc::SyncSender<Option<String>>>,
+        on_audio: AudioCallback,
+    ) -> bool {
+        let _com = ComGuard::init();
+        let Some(enumerator) = create_enumerator() else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        let device: Option<IMMDevice> = if loopback {
+            // SAFETY: `enumerator` es válido.
+            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                // SAFETY: ídem.
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) })
+                .ok()
+        } else if let Some(id) = &wanted_id {
+            let wide = HSTRING::from(id.as_str());
+            // SAFETY: `enumerator` y `wide` son válidos.
+            unsafe { enumerator.GetDevice(&wide) }.ok()
+        } else {
+            // SAFETY: `enumerator` es válido.
+            unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+                // SAFETY: ídem.
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) })
+                .ok()
+        };
+        let Some(device) = device else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        let resolved_id = device_id_string(&device).unwrap_or_default();
+        // SAFETY: `device` es válido.
+        let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        // SAFETY: `client` es válido; devuelve memoria asignada por `CoTaskMemAlloc`.
+        let Ok(mix_fmt) = (unsafe { client.GetMixFormat() }) else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        let parsed = parse_wave_format(mix_fmt);
+        let stream_flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+        // Búfer compartido de 20 ms (en unidades de 100 ns).
+        let init_res = parsed.and_then(|info| {
+            // SAFETY: `client` y `mix_fmt` son válidos.
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 200_000, 0, mix_fmt, None) }
+                .ok()
+                .map(|()| info)
+        });
+        // SAFETY: `mix_fmt` fue devuelto por `GetMixFormat` (`CoTaskMemAlloc`).
+        unsafe { CoTaskMemFree(Some(mix_fmt.cast())) };
+
+        let Some((channels, sample_rate, kind)) = init_res else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        // SAFETY: `client` está inicializado.
+        let Ok(capture) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        };
+        // SAFETY: `client` está inicializado.
+        if unsafe { client.Start() }.is_err() {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(None);
+            }
+            return false;
+        }
+
+        running.store(true, Ordering::Relaxed);
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Some(resolved_id));
+        }
+
+        let bytes_per_sample = match kind {
+            SampleKind::F32 | SampleKind::I32 => 4,
+            SampleKind::I16 => 2,
+            SampleKind::I24 => 3,
+        };
+        let mut f32_buf = Vec::<f32>::with_capacity(channels * 1024);
+        let mut broken = false;
+
+        while !broken && !stop_flag.load(Ordering::Relaxed) {
+            let mut got_packet = false;
+            loop {
+                // SAFETY: `capture` es un `IAudioCaptureClient` válido.
+                let packet_frames = match unsafe { capture.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(_) => {
+                        broken = true;
+                        break;
+                    }
+                };
+                if packet_frames == 0 {
+                    break;
+                }
+                got_packet = true;
+                let mut data_ptr = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                // SAFETY: `capture` es válido; `GetBuffer` devuelve un puntero válido hasta `ReleaseBuffer`.
+                if unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }.is_err() {
+                    broken = true;
+                    break;
+                }
+                let total_samples = (num_frames as usize).saturating_mul(channels);
+                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                    f32_buf.clear();
+                    f32_buf.resize(total_samples, 0.0);
+                } else {
+                    let byte_len = total_samples.saturating_mul(bytes_per_sample);
+                    // SAFETY: WASAPI garantiza `num_frames * channels * bytes_per_sample` bytes legibles en `data_ptr`.
+                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                    convert_samples(raw, kind, &mut f32_buf);
+                }
+                // SAFETY: emparejado 1:1 con `GetBuffer`.
+                let _ = unsafe { capture.ReleaseBuffer(num_frames) };
+                if !f32_buf.is_empty() && !stop_flag.load(Ordering::Relaxed) {
+                    on_audio(&f32_buf, channels, sample_rate, Some(Instant::now()));
+                }
+            }
+            if !got_packet && !broken {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        running.store(false, Ordering::Relaxed);
+        // SAFETY: `client` es válido.
+        let _ = unsafe { client.Stop() };
+        true
+    }
+
     fn start_inner(wanted_id: Option<String>, loopback: bool, on_audio: AudioCallback) -> Option<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(false));
@@ -248,130 +404,10 @@ impl AudioCaptureStream {
         let running_t = running.clone();
 
         let thread = std::thread::Builder::new()
-            .name(if loopback { "streamo-sysaudio".into() } else { "streamo-mic".into() })
+            .name(if loopback { "streamo-sysaud".into() } else { "streamo-mic".into() })
             .spawn(move || {
                 set_thread_qos(ThreadQos::UserInteractive);
-                let _com = ComGuard::init();
-                let Some(enumerator) = create_enumerator() else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                let device: Option<IMMDevice> = if loopback {
-                    // SAFETY: `enumerator` es válido.
-                    unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-                        // SAFETY: ídem.
-                        .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) })
-                        .ok()
-                } else if let Some(id) = &wanted_id {
-                    let wide = HSTRING::from(id.as_str());
-                    // SAFETY: `enumerator` y `wide` son válidos.
-                    unsafe { enumerator.GetDevice(&wide) }.ok()
-                } else {
-                    // SAFETY: `enumerator` es válido.
-                    unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-                        // SAFETY: ídem.
-                        .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) })
-                        .ok()
-                };
-                let Some(device) = device else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                let resolved_id = device_id_string(&device).unwrap_or_default();
-                // SAFETY: `device` es válido.
-                let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                // SAFETY: `client` es válido; devuelve memoria asignada por `CoTaskMemAlloc`.
-                let Ok(mix_fmt) = (unsafe { client.GetMixFormat() }) else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                let parsed = parse_wave_format(mix_fmt);
-                let stream_flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
-                // Búfer compartido de 20 ms (en unidades de 100 ns).
-                let init_res = parsed.and_then(|info| {
-                    // SAFETY: `client` y `mix_fmt` son válidos.
-                    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 200_000, 0, mix_fmt, None) }
-                        .ok()
-                        .map(|()| info)
-                });
-                // SAFETY: `mix_fmt` fue devuelto por `GetMixFormat` (`CoTaskMemAlloc`).
-                unsafe { CoTaskMemFree(Some(mix_fmt.cast())) };
-
-                let Some((channels, sample_rate, kind)) = init_res else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                // SAFETY: `client` está inicializado.
-                let Ok(capture) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                // SAFETY: `client` está inicializado.
-                if unsafe { client.Start() }.is_err() {
-                    let _ = ready_tx.send(None);
-                    return;
-                }
-
-                running_t.store(true, Ordering::Relaxed);
-                let _ = ready_tx.send(Some(resolved_id));
-
-                let bytes_per_sample = match kind {
-                    SampleKind::F32 | SampleKind::I32 => 4,
-                    SampleKind::I16 => 2,
-                    SampleKind::I24 => 3,
-                };
-                let mut f32_buf = Vec::<f32>::with_capacity(channels * 1024);
-
-                while !stop_t.load(Ordering::Relaxed) {
-                    let mut got_packet = false;
-                    loop {
-                        // SAFETY: `capture` es un `IAudioCaptureClient` válido.
-                        let packet_frames = match unsafe { capture.GetNextPacketSize() } {
-                            Ok(n) => n,
-                            Err(_) => {
-                                stop_t.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        };
-                        if packet_frames == 0 {
-                            break;
-                        }
-                        got_packet = true;
-                        let mut data_ptr = std::ptr::null_mut();
-                        let mut num_frames = 0u32;
-                        let mut flags = 0u32;
-                        // SAFETY: `capture` es válido; `GetBuffer` devuelve un puntero válido hasta `ReleaseBuffer`.
-                        if unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }.is_err() {
-                            stop_t.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        let total_samples = (num_frames as usize).saturating_mul(channels);
-                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                            f32_buf.clear();
-                            f32_buf.resize(total_samples, 0.0);
-                        } else {
-                            let byte_len = total_samples.saturating_mul(bytes_per_sample);
-                            // SAFETY: WASAPI garantiza `num_frames * channels * bytes_per_sample` bytes legibles en `data_ptr`.
-                            let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                            convert_samples(raw, kind, &mut f32_buf);
-                        }
-                        // SAFETY: emparejado 1:1 con `GetBuffer`.
-                        let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-                        if !f32_buf.is_empty() && !stop_t.load(Ordering::Relaxed) {
-                            on_audio(&f32_buf, channels, sample_rate, Some(Instant::now()));
-                        }
-                    }
-                    if !got_packet {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-
-                running_t.store(false, Ordering::Relaxed);
-                // SAFETY: `client` es válido.
-                let _ = unsafe { client.Stop() };
+                Self::run_inner_blocking(wanted_id, loopback, &stop_t, &running_t, Some(ready_tx), on_audio);
             })
             .ok()?;
 
