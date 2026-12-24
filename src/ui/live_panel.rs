@@ -5,7 +5,7 @@ use super::chat::{self, Chat};
 use super::main_view::MainView;
 use super::twitch::{Twitch, languages, lucide};
 use super::youtube::YouTube;
-use super::{AppIcon, palette};
+use super::{AppIcon, components::{self, PillTone}, palette, theme};
 use crate::config::Platform;
 use crate::i18n::tr;
 use crate::twitch::api;
@@ -17,9 +17,9 @@ use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputS
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -31,13 +31,16 @@ use std::time::Duration;
 pub const PANEL_WIDTH: f32 = 340.;
 
 /// Botón de la barra superior que muestra u oculta el panel.
-pub fn toggle_button(selected: bool) -> Button {
-    Button::new("toggle-chat-panel")
-        .ghost()
-        .small()
-        .icon(AppIcon::MessageSquare.icon())
-        .selected(selected)
-        .tooltip(tr("Panel de chat e información del stream", "Chat and stream info panel"))
+pub fn toggle_button(selected: bool) -> Stateful<Div> {
+    components::icon_pill(
+        "toggle-chat-panel",
+        AppIcon::MessageSquare.icon(),
+        if selected { PillTone::SubtleAccent } else { PillTone::Secondary },
+        26.,
+    )
+    .tooltip(|window, cx| {
+        Tooltip::new(tr("Panel de chat e información del stream", "Chat and stream info panel")).build(window, cx)
+    })
 }
 
 /// A qué chats se envía lo que se escribe (si están los dos conectados).
@@ -119,6 +122,11 @@ impl LivePanel {
         let category = cx.new(|cx| InputState::new(window, cx).placeholder(category_hint));
         let tags = cx.new(|cx| InputState::new(window, cx).placeholder(tags_hint));
         let _subs = vec![
+            cx.observe(&main, |this: &mut Self, _, cx| {
+                if crate::i18n::is_english() != this.placeholders_english {
+                    cx.notify();
+                }
+            }),
             cx.observe(&chat, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
             cx.observe_in(&twitch, window, |this: &mut Self, twitch, window, cx| {
@@ -187,7 +195,7 @@ impl LivePanel {
         self.tags.update(cx, |s, cx| s.set_value(info.tags.join(", "), window, cx));
         self.language = if info.broadcaster_language.is_empty() { "other".into() } else { info.broadcaster_language };
         self.category_pick =
-            (!info.game_id.is_empty()).then(|| api::Category { id: info.game_id, name: info.game_name });
+            (!info.game_id.is_empty()).then_some(api::Category { id: info.game_id, name: info.game_name });
         self.results.clear();
         self.searching = false;
         self.form_error = None;
@@ -818,13 +826,16 @@ impl LivePanel {
                 )
             })
             .when_some(error, |el, error| {
+                let p = theme::current();
                 el.child(
                     div()
                         .px_3()
                         .py_2()
-                        .rounded(theme.radius)
-                        .bg(palette::live().opacity(0.12))
-                        .text_color(palette::live())
+                        .rounded(p.radius_md)
+                        .bg(p.live_danger_soft)
+                        .border_1()
+                        .border_color(p.live_danger_border)
+                        .text_color(p.live_danger)
                         .text_xs()
                         .child(error),
                 )
@@ -832,7 +843,7 @@ impl LivePanel {
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(div().flex_1().min_h_0().child(v_flex().size_full().overflow_y_scrollbar().child(body)))
+            .child(div().flex_1().min_h_0().child(v_flex().size_full().pr(px(14.)).overflow_y_scrollbar().child(body)))
             .child(
                 h_flex()
                     .flex_none()
@@ -872,36 +883,40 @@ impl Render for LivePanel {
             self.renders += 1;
         }
         self.sync_placeholders(window, cx);
-        let theme = cx.theme().clone();
+        let p = theme::current();
         let (twitch_on, youtube_on) = (self.twitch.read(cx).user.is_some(), self.youtube.read(cx).channel.is_some());
-        let dot = |ok: bool, expired: bool| if expired { palette::warn() } else if ok { palette::ok() } else { theme.muted_foreground };
+        let dot = |ok: bool, expired: bool| if expired { p.warn_caution } else if ok { p.ok_success } else { p.text_muted };
         let t = self.twitch.read(cx);
         let twitch_dot = dot(t.chat_status == ChatStatus::Connected, t.expired);
         let y = self.youtube.read(cx);
         let youtube_dot = dot(y.is_live(), y.expired);
         let platform = |platform: Platform, color: Hsla| {
             h_flex()
-                .gap_1()
-                .child(super::platform_logo_sized(platform, 16., theme.muted_foreground))
+                .h(px(22.))
+                .px_2()
+                .gap_1p5()
+                .items_center()
+                .rounded_full()
+                .bg(p.surface_raised)
+                .when(p.borders_enabled, |d| d.border_1().border_color(p.border))
+                .child(super::platform_logo_sized(platform, 13., p.text_muted))
                 .child(div().size(px(6.)).rounded_full().bg(color))
         };
         let header = h_flex()
             .flex_none()
-            .h(px(36.))
+            .h(px(38.))
             .pl_3()
-            .pr_1()
-            .gap_3()
+            .pr_2()
+            .gap_2()
+            .items_center()
             .border_b_1()
-            .border_color(theme.border)
-            .child(div().flex_1().min_w_0().text_sm().font_semibold().child("Chat"))
+            .border_color(p.divider)
+            .child(components::section_caption(tr("Chat en directo", "Live Chat")).flex_1().min_w_0())
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
             .child(
-                Button::new("chat-panel-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(tr("Ocultar el panel", "Hide the panel"))
+                components::icon_pill("chat-panel-close", Icon::new(IconName::Close), PillTone::Ghost, 24.)
+                    .tooltip(|window, cx| Tooltip::new(tr("Ocultar el panel", "Hide the panel")).build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
         // La información del stream es de Twitch: sin Twitch sólo queda el chat.
@@ -909,27 +924,37 @@ impl Render for LivePanel {
             self.tab = 0;
         }
         let labels = if twitch_on { vec!["Chat", tr("Información del stream", "Stream info")] } else { vec!["Chat"] };
-        let tabs = TabBar::new("chat-panel-tabs")
-            .underline()
-            .small()
-            .px_2()
-            .selected_index(self.tab)
-            .children(labels.iter().map(|label| Tab::new().label(*label)))
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.tab = *ix;
-                cx.notify();
-            }));
+        let current_tab = self.tab;
+        let tabs = h_flex().flex_none().px_3().py_2().border_b_1().border_color(p.divider).child(
+            components::capsule().w_full().children(labels.iter().enumerate().map(|(ix, label)| {
+                let active = ix == current_tab;
+                components::pill_action(
+                    ("chat-panel-tab", ix),
+                    None,
+                    *label,
+                    if active { PillTone::Primary } else { PillTone::Ghost },
+                    24.,
+                )
+                .flex_1()
+                .px_2p5()
+                .text_xs()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.tab = ix;
+                    cx.notify();
+                }))
+            })),
+        );
         let body = if self.tab == 0 { self.chat_tab(cx) } else { self.info_tab(cx) };
         v_flex()
             .w(px(PANEL_WIDTH))
             .flex_none()
             .h_full()
             .min_h_0()
-            .bg(palette::panel())
+            .bg(p.surface)
             .border_l_1()
-            .border_color(cx.theme().border)
+            .border_color(p.border)
             .child(header)
-            .child(div().flex_none().child(tabs))
+            .when(twitch_on, |el| el.child(tabs))
             .child(body)
     }
 }
@@ -1255,7 +1280,7 @@ mod tests {
         // La X de la tarjeta, cuando el motor ya la ha colocado en el lienzo.
         let start = std::time::Instant::now();
         let button = loop {
-            cx.update(|window, cx| frame(window, cx));
+            cx.update(frame);
             if let Some(bounds) = cx.debug_bounds("hide-chat") {
                 break bounds;
             }

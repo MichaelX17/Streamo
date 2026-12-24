@@ -14,7 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -1006,17 +1006,26 @@ fn apply_stream_key(m: &mut MainView, key: String, enable: bool) -> bool {
 // Ajustes → Emisión: bloque «Conectar con Twitch»
 // =====================================================================
 
-pub fn status_box(color: Hsla, cx: &App) -> Div {
-    h_flex().gap_2().px_3().py_2().rounded(cx.theme().radius).bg(color.opacity(0.1))
+pub fn status_box(color: Hsla, _cx: &App) -> Div {
+    let p = super::theme::current();
+    let bg = super::theme::blend_over(p.surface, color, if p.is_dark { 0.16 } else { 0.12 });
+    let border = super::theme::blend_over(bg, color, 0.32);
+    h_flex()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(p.radius_md)
+        .bg(bg)
+        .when(p.borders_enabled, |el| el.border_1().border_color(border))
 }
 
 pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App) -> AnyElement {
     let t = twitch.read(cx);
-    let theme = cx.theme();
-    let muted = theme.muted_foreground;
+    let p = super::theme::current();
+    let muted = p.text_secondary;
     let act = |f: fn(&mut Twitch, &mut Context<Twitch>)| {
         let twitch = twitch.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, f)
     };
     if twitch::client_id().is_none() {
         return div()
@@ -1145,17 +1154,32 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .gap_2()
                 .px_3()
                 .py_2p5()
-                .rounded(theme.radius)
-                .bg(palette::accent().opacity(0.1))
-                .child(div().text_sm().child(tr(
+                .rounded(p.radius_md)
+                .bg(p.accent_soft)
+                .when(p.borders_enabled, |el| el.border_1().border_color(p.accent_border))
+                .child(div().text_sm().text_color(p.text_primary).child(tr(
                     "Autoriza Streamo en la pestaña que se ha abierto en tu navegador.",
                     "Authorize Streamo in the tab that opened in your browser.",
                 )))
                 .child(
                     h_flex()
                         .gap_3()
+                        .items_center()
                         .child(div().text_xs().text_color(muted).child(tr("Si te lo pide, introduce el código:", "If asked, enter the code:")))
-                        .child(div().text_lg().font_bold().font_family("Menlo").child(code.clone())),
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(p.radius_sm)
+                                .bg(p.surface_raised)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_lg()
+                                .font_bold()
+                                .font_features(super::tabular_figures())
+                                .text_color(p.text_primary)
+                                .child(code.clone()),
+                        ),
                 )
                 .child(
                     h_flex()

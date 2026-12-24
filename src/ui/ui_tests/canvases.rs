@@ -102,7 +102,7 @@ fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppC
     }).unwrap();
     cx.run_until_parked();
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     let picker = cx.debug_bounds("camera-picker").expect("selector en propiedades");
     cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
     cx.simulate_keystrokes("down enter");
@@ -110,7 +110,7 @@ fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppC
     main.read_with(&cx, |m, _| assert_eq!(m.source(id).unwrap(), expected));
     let cameras = crate::engine::devices::list_cameras();
     if !cameras.is_empty() {
-        cx.update(|window, cx| frame(window, cx));
+        cx.update(frame);
         let picker = cx.debug_bounds("camera-picker").unwrap();
         cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
         cx.simulate_keystrokes("down down enter");

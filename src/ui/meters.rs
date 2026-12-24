@@ -17,11 +17,13 @@ use super::palette;
 use arrayvec::ArrayVec;
 use crate::engine::Engine;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
-/// Cada cuánto se leen los picos (~60 Hz).
+/// Intervalo nominal a 60 Hz (usado en los tests de temporización).
+#[cfg(test)]
 const INTERVAL: Duration = Duration::from_millis(16);
 /// Con la ventana oculta (el preview no se pinta) basta con leerlos de vez en
 /// cuando: los picos se acumulan entre lecturas y no se pierde ninguno.
@@ -38,11 +40,16 @@ const REDRAW_DB: f32 = 0.12;
 /// Mientras llegan frames del preview, los vúmetros se actualizan en el mismo
 /// repintado que cada frame y el temporizador sólo cubre los huecos: espera
 /// este margen de más para no adelantarse al siguiente frame. Si no, en una
-/// pantalla de 120 Hz cada frame del preview y cada lectura de los vúmetros
-/// serían repintados distintos de toda la ventana.
-const PREVIEW_SLACK: Duration = Duration::from_millis(4);
+/// pantalla de 120 Hz o en modo ahorro a 30 fps cada lectura de los vúmetros
+/// provocaría un repintado extra entre frames del preview.
+const PREVIEW_SLACK: Duration = Duration::from_millis(6);
 /// Un frame del preview más antiguo que esto ya no marca el ritmo.
-const PREVIEW_RECENT: Duration = Duration::from_millis(100);
+const PREVIEW_RECENT: Duration = Duration::from_millis(120);
+
+/// Intervalo de muestreo sincronizado con la tasa objetivo del preview (33 ms a 30 fps, 16 ms a 60 fps).
+fn interval_for_fps(fps: u32) -> Duration {
+    Duration::from_millis(1000 / u64::from(fps.clamp(15, 60)))
+}
 
 /// Pico lineal (0…1+) → dB FS, con suelo en `FLOOR_DB`.
 pub fn to_db(peak: f32) -> f32 {
@@ -113,10 +120,27 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
     last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
+/// Estado suavizado (dB) de una fuente de audio de escena (`SourceKind::AudioSource`).
+#[derive(Clone, Copy, Debug)]
+pub struct ExtraMeter {
+    pub db: [f32; 2],
+    held: [f32; 2],
+    drawn: [f32; 2],
+    pub live: bool,
+}
+
+impl Default for ExtraMeter {
+    fn default() -> Self {
+        Self { db: [FLOOR_DB; 2], held: [FLOOR_DB; 2], drawn: [FLOOR_DB; 2], live: false }
+    }
+}
+
 pub struct Meters {
     engine: Engine,
     /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
     pub db: [f32; 6],
+    /// Niveles suavizados de las fuentes de audio de escena (`SourceKind::AudioSource`).
+    pub extra: HashMap<u64, ExtraMeter>,
     pub mic_live: bool,
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
@@ -135,7 +159,11 @@ impl Meters {
         let visible = engine.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let interval = if visible.preview_visible() { INTERVAL } else { HIDDEN_INTERVAL };
+                let interval = if visible.preview_visible() {
+                    interval_for_fps(visible.preview_target_fps())
+                } else {
+                    HIDDEN_INTERVAL
+                };
                 let Ok(due) = this.read_with(cx, |this, _| this.due(interval, Instant::now())) else { break };
                 let wait = due.saturating_duration_since(Instant::now());
                 if !wait.is_zero() {
@@ -156,6 +184,7 @@ impl Meters {
         Self {
             engine,
             db: [FLOOR_DB; 6],
+            extra: HashMap::new(),
             mic_live: false,
             system_live: false,
             mic_clipping: false,
@@ -178,7 +207,8 @@ impl Meters {
     pub fn preview_frame(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.last_preview = Some(now);
-        if now.saturating_duration_since(self.last) >= INTERVAL / 2 {
+        let min_gap = interval_for_fps(self.engine.preview_target_fps()) / 2;
+        if now.saturating_duration_since(self.last) >= min_gap {
             self.tick(cx);
         }
     }
@@ -204,8 +234,35 @@ impl Meters {
         changed |= self.db.iter().zip(&self.drawn).any(|(db, drawn)| {
             (db - drawn).abs() >= REDRAW_DB || (*db == FLOOR_DB) != (*drawn == FLOOR_DB)
         });
+        let extra_raw = self.engine.extra_audio_levels();
+        let mut active_ids: ArrayVec<u64, 32> = ArrayVec::new();
+        for (id, pl, pr, live) in extra_raw {
+            let _ = active_ids.try_push(id);
+            let m = self.extra.entry(id).or_default();
+            if m.live != live {
+                m.live = live;
+                changed = true;
+            }
+            for (ch, peak) in [pl, pr].into_iter().enumerate() {
+                m.held[ch] = hold(m.held[ch], to_db(peak), dt);
+                m.db[ch] = follow(m.db[ch], m.held[ch], dt);
+                if (m.db[ch] - m.drawn[ch]).abs() >= REDRAW_DB
+                    || (m.db[ch] == FLOOR_DB) != (m.drawn[ch] == FLOOR_DB)
+                {
+                    changed = true;
+                }
+            }
+        }
+        let before_len = self.extra.len();
+        self.extra.retain(|id, _| active_ids.contains(id));
+        if self.extra.len() != before_len {
+            changed = true;
+        }
         if changed {
             self.drawn = self.db;
+            for m in self.extra.values_mut() {
+                m.drawn = m.db;
+            }
             cx.notify();
         }
     }
@@ -214,8 +271,8 @@ impl Meters {
 #[cfg(test)]
 mod tests {
     use super::{FLOOR_DB, RELEASE_DB_PER_SEC, follow, fraction, hold, mix, palette, segments, to_db};
-    use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, next_due};
-    use std::time::Instant;
+    use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, interval_for_fps, next_due};
+    use std::time::{Duration, Instant};
 
     /// Con frames del preview recientes, el temporizador espera un poco más para
     /// que la lectura vaya en el repintado del siguiente frame; sin ellos, su ritmo normal.
@@ -225,8 +282,19 @@ mod tests {
         assert_eq!(next_due(start, None, INTERVAL, start), start + INTERVAL);
         assert_eq!(next_due(start, Some(start), INTERVAL, start), start + INTERVAL + PREVIEW_SLACK);
         assert_eq!(next_due(start, Some(start), INTERVAL, start + PREVIEW_RECENT), start + INTERVAL);
-        // A 60 fps el siguiente frame (16,7 ms) llega antes que el temporizador.
-        assert!(next_due(start, Some(start), INTERVAL, start) > start + std::time::Duration::from_micros(16_667));
+        // Al ritmo del preview el siguiente frame llega antes que el temporizador de respaldo.
+        assert!(next_due(start, Some(start), INTERVAL, start) > start + INTERVAL);
+    }
+
+    #[test]
+    fn eco_fps_paces_timer_to_30hz_without_mid_frame_wakeups() {
+        let eco_interval = interval_for_fps(30);
+        assert_eq!(eco_interval, Duration::from_millis(33));
+        assert_eq!(interval_for_fps(60), Duration::from_millis(16));
+        let start = Instant::now();
+        // A 30 fps (33,3 ms entre frames) el temporizador de respaldo espera 39 ms,
+        // cediendo siempre al siguiente `preview_frame` sin duplicar repintados.
+        assert!(next_due(start, Some(start), eco_interval, start) > start + Duration::from_millis(34));
     }
 
     const DT: f32 = 1. / 60.;

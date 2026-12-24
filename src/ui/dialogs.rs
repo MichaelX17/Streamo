@@ -3,9 +3,10 @@
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
-    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
-    TwitchAlertStyle, now_ms,
+    AudioSourceConfig, AudioSourceKind, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, CameraBackendConfig,
+    CameraFormatConfig, CameraSettings, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown, CountdownFont,
+    CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, MediaOptions, Platform, SlideShowConfig,
+    SlideTransition, SlideVisibilityBehavior, SourceKind, TextAlignConfig, TextStyle, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
@@ -27,20 +28,31 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum NewSource {
     Display,
     Window,
     Camera,
+    #[cfg(target_os = "linux")]
+    CameraPipeWire,
+    #[cfg(target_os = "linux")]
+    AudioSource(AudioSourceKind),
     Image,
+    ImageSlideShow,
     Video,
     Text,
+    Scene,
     Color,
     Countdown,
     ChatFeed,
     Chat,
     Browser,
     TwitchAlerts,
+    ObsPlugin {
+        obs_id: String,
+        plugin_id: String,
+        display_name: String,
+    },
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -89,6 +101,78 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             let id = m.add_source(tr("Navegador", "Browser").into(), SourceKind::Browser(browser), cx);
             edit_source(m, id, window, cx);
         }
+        #[cfg(target_os = "linux")]
+        NewSource::CameraPipeWire => {
+            let id = m.add_source(
+                tr("Cámara (PipeWire BETA)", "Camera (PipeWire BETA)").into(),
+                SourceKind::Camera { device_id: "pipewire:camera".into() },
+                cx,
+            );
+            if let Some(src) = m.source_mut(id) {
+                src.camera_settings.backend = CameraBackendConfig::PipeWire;
+                m.scene_changed(cx);
+            }
+            edit_source(m, id, window, cx);
+        }
+        #[cfg(target_os = "linux")]
+        NewSource::AudioSource(backend) => {
+            let load = cx.background_spawn(async move {
+                ::platform::audio_sources::list_audio_source_devices(backend.to_platform())
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let devices = load.await;
+                this.update_in(cx, |m, window, cx| {
+                    let (dev_id, dev_label) = devices
+                        .first()
+                        .map(|d| (d.id.clone(), d.name.clone()))
+                        .unwrap_or_else(|| ("default".into(), backend.label().into()));
+                    let cfg = AudioSourceConfig {
+                        backend,
+                        device_id: dev_id,
+                        device_label: dev_label.clone(),
+                        ..AudioSourceConfig::default()
+                    };
+                    let id = m.add_source(backend.label().into(), SourceKind::AudioSource(cfg), cx);
+                    edit_source(m, id, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+        NewSource::ImageSlideShow => {
+            let id = m.add_source(
+                tr("Presentación de imágenes", "Image Slide Show").into(),
+                SourceKind::ImageSlideShow(SlideShowConfig::default()),
+                cx,
+            );
+            edit_source(m, id, window, cx);
+        }
+        NewSource::ObsPlugin { obs_id, plugin_id, display_name } => {
+            let cfg = crate::config::ObsPluginSourceConfig {
+                obs_id,
+                plugin_id,
+                display_name: display_name.clone(),
+                settings_json: "{}".into(),
+            };
+            let id = m.add_source(display_name, SourceKind::ObsPlugin(cfg), cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Scene => {
+            let active_id = m.config.active_scene().id;
+            let Some(other) = m.config.scenes.iter().find(|s| s.id != active_id) else {
+                window.push_notification(
+                    Notification::info(tr(
+                        "Crea al menos otra escena para poder anidarla aquí.",
+                        "Create at least one other scene before adding a Nested Scene.",
+                    )),
+                    cx,
+                );
+                return;
+            };
+            let (target_id, target_name) = (other.id, other.name.clone());
+            let id = m.add_source(target_name, SourceKind::Scene { scene_id: target_id }, cx);
+            edit_source(m, id, window, cx);
+        }
         NewSource::Image => {
             let paths = cx.prompt_for_paths(PathPromptOptions {
                 files: true,
@@ -128,8 +212,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                                 )
                             } else {
                                 tr(
-                                    "Formato no compatible. Convierte el archivo a MP4, MOV o M4V.",
-                                    "Unsupported format. Convert the file to MP4, MOV or M4V.",
+                                    "Formato multimedia no compatible.",
+                                    "Unsupported media format.",
                                 )
                             })
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
@@ -164,7 +248,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             }
             m.enumerating_devices = true;
             // La enumeración puede tardar: se hace fuera del hilo de UI.
-            let load = cx.background_spawn(async move { Devices::load(kind) });
+            let kind_bg = kind.clone();
+            let load = cx.background_spawn(async move { Devices::load(kind_bg) });
             cx.spawn_in(window, async move |this, cx| {
                 let found = load.await;
                 this.update_in(cx, |m, window, cx| {
@@ -178,10 +263,26 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
     }
 }
 
-/// Contenedores que AVFoundation sabe abrir.
+/// Contenedores de vídeo y audio soportados (FFmpeg en Linux/Windows, AVFoundation en macOS).
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+    if cfg!(target_os = "macos") {
+        matches!(
+            ext.as_str(),
+            "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2" | "mp3" | "m4a" | "wav" | "aiff" | "aif" | "aac" | "caf" | "flac"
+        )
+    } else {
+        matches!(
+            ext.as_str(),
+            // Vídeo
+            "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm" | "avi" | "flv" | "ts" | "m2ts" | "mts"
+                | "mpg" | "mpeg" | "wmv" | "ogv" | "3gp" | "3g2" | "gif" | "vob" | "asf" | "mxf"
+                | "rmvb" | "divx" | "f4v" | "m3u8"
+                // Audio
+                | "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "aac" | "m4a" | "wma"
+                | "aiff" | "aif" | "ac3" | "dts" | "mka" | "wv" | "ape" | "amr" | "caf"
+        )
+    }
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.
@@ -239,7 +340,32 @@ fn label_screens(displays: &[DisplayInfo], names: &HashMap<u32, String>, main: u
         .collect()
 }
 
+fn next_portal_window_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| (d.as_secs() as u32) ^ (d.subsec_nanos() >> 12));
+    0x8000_0000 | ((seed.wrapping_add(n)) & 0x7FFF_FFFF).max(1)
+}
+
 fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut Window, cx: &mut Context<MainView>) {
+    // En Linux Wayland, X11/XWayland sólo ve aplicaciones XWayland (p. ej. Steam).
+    // Abrimos directamente una fuente de ventana con ID único para que XDG Desktop Portal
+    // muestre el selector nativo de ventanas de Wayland.
+    if kind == NewSource::Window && devices::uses_portal_window_picker() {
+        let title = tr("Ventana (Portal Wayland)", "Window (Wayland Portal)").to_string();
+        let window_id = next_portal_window_id();
+        let id = m.add_source(
+            title.clone(),
+            SourceKind::Window { window_id, title, restore_token: None },
+            cx,
+        );
+        m.fit_to_canvas(id, cx);
+        return;
+    }
+
     let (title, empty, choices): (&'static str, &'static str, Vec<Choice>) = match kind {
         NewSource::Display => (
             tr("Captura de pantalla", "Screen capture"),
@@ -250,7 +376,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     name: d.title.clone(),
                     title: d.title,
                     detail: d.detail,
-                    kind: SourceKind::Display { display_id: d.id, show_cursor: true, uuid: d.uuid },
+                    kind: SourceKind::Display { display_id: d.id, show_cursor: true, uuid: d.uuid, restore_token: None },
                 })
                 .collect(),
         ),
@@ -265,7 +391,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     title: w.title.clone(),
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
                     name: format!("{} — {}", w.app, w.title),
-                    kind: SourceKind::Window { window_id: w.id, title: w.title.clone() },
+                    kind: SourceKind::Window { window_id: w.id, title: w.title.clone(), restore_token: None },
                 })
                 .collect(),
         ),
@@ -292,17 +418,28 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
         return;
     }
     let main = cx.entity().downgrade();
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
+    let kind_icon = match kind {
+        NewSource::Display => AppIcon::Monitor,
+        NewSource::Window => AppIcon::Window,
+        _ => AppIcon::Camera,
+    };
+    window.open_dialog(cx, move |dialog, _, _cx| {
+        let p = super::theme::current();
         let rows = choices.iter().enumerate().map(|(ix, choice)| {
             let (main, choice2) = (main.clone(), choice.clone());
-            v_flex()
+            h_flex()
                 .id(("choice", ix))
+                .w_full()
+                .gap_3()
                 .px_3()
-                .py_2()
-                .rounded(theme.radius)
+                .py_2p5()
+                .items_center()
+                .rounded(p.radius_md)
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border)
                 .cursor_pointer()
-                .hover(|s| s.bg(palette::row_hover()))
+                .hover(move |s| s.bg(p.surface_hover).border_color(p.border_hover))
                 .on_click(move |_, window, cx| {
                     let choice = choice2.clone();
                     main.update(cx, |m, cx| {
@@ -315,19 +452,71 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     .ok();
                     window.close_dialog(cx);
                 })
-                .child(div().text_sm().truncate().child(choice.title.clone()))
-                .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(choice.detail.clone()))
+                .child(
+                    h_flex()
+                        .size(px(32.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .text_color(p.accent_ink)
+                        .child(kind_icon.icon().small()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .truncate()
+                                .child(choice.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .truncate()
+                                .child(choice.detail.clone()),
+                        ),
+                )
         });
-        dialog.title(title).w(px(520.)).child(
-            v_flex()
-                .max_h(px(420.))
-                .gap_0p5()
-                .overflow_y_scrollbar()
-                .when(choices.is_empty(), |el| {
-                    el.child(div().p_3().text_sm().text_color(theme.muted_foreground).child(empty))
-                })
-                .children(rows),
-        )
+        let card = super::components::bento_card()
+            .child(super::components::card_header(
+                tr("Dispositivos disponibles", "Available Sources"),
+                super::components::micro_tag(
+                    choices.len().to_string(),
+                    p.text_secondary,
+                    p.surface_raised,
+                ),
+            ))
+            .child(
+                v_flex()
+                    .max_h(px(400.))
+                    .p_2p5()
+                    .gap_1p5()
+                    .pr(px(14.))
+                    .overflow_y_scrollbar()
+                    .when(choices.is_empty(), |el| {
+                        el.child(
+                            super::components::inset_tile()
+                                .p_4()
+                                .child(div().text_sm().text_color(p.text_secondary).child(empty)),
+                        )
+                    })
+                    .children(rows),
+            );
+        dialog
+            .title(title)
+            .w(px(540.))
+            .child(card)
+            .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel")))))
     });
 }
 
@@ -356,6 +545,248 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
     });
 }
 
+/// Colores predefinidos estilo OBS para etiquetar escenas.
+const SCENE_COLOR_PRESETS: [u32; 9] = [
+    0xE53935, // Rojo
+    0xFB8C00, // Naranja
+    0xFDD835, // Amarillo
+    0x43A047, // Verde
+    0x00ACC1, // Turquesa
+    0x1E88E5, // Azul
+    0x8E24AA, // Morado
+    0xD81B60, // Rosa
+    0x78909C, // Gris
+];
+
+fn parse_hex_rgb(text: &str) -> Option<u32> {
+    let trimmed = text.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 16).ok()
+}
+
+pub fn set_scene_color(m: &mut MainView, scene_id: u64, window: &mut Window, cx: &mut Context<MainView>) {
+    let current = m
+        .config
+        .scenes
+        .iter()
+        .find(|s| s.id == scene_id)
+        .and_then(|s| s.color);
+    let initial = current.map(|c| format!("#{c:06X}")).unwrap_or_default();
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial).placeholder("#RRGGBB"));
+    let main = cx.entity().downgrade();
+    window.open_dialog(cx, move |dialog, _, _cx| {
+        let p = super::theme::current();
+        let (input_ok, main_ok) = (input.clone(), main.clone());
+        let main_clear = main.clone();
+        let swatches = SCENE_COLOR_PRESETS.iter().enumerate().map(|(ix, &c)| {
+            let main_c = main.clone();
+            let selected = current == Some(c);
+            let rgb_bytes = [((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8];
+            let ink = super::theme::on_accent_for_rgb(rgb_bytes);
+            h_flex()
+                .id(("scene-color-preset", ix))
+                .size(px(26.))
+                .items_center()
+                .justify_center()
+                .rounded(p.radius_sm)
+                .bg(rgb(c))
+                .border_2()
+                .border_color(if selected { p.text_primary } else { p.border })
+                .cursor_pointer()
+                .when(selected, |el| {
+                    el.child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Check).xsmall().text_color(ink))
+                })
+                .on_click(move |_, window, cx| {
+                    main_c.update(cx, |m, cx| m.set_scene_color(scene_id, Some(c), cx)).ok();
+                    window.close_dialog(cx);
+                })
+        });
+        dialog
+            .title(tr("Color de la escena", "Scene color"))
+            .w(px(380.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(h_flex().gap_2().flex_wrap().children(swatches))
+                    .child(Input::new(&input)),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("scene-color-clear")
+                            .outline()
+                            .label(tr("Quitar color", "Clear color"))
+                            .on_click(move |_, window, cx| {
+                                main_clear.update(cx, |m, cx| m.set_scene_color(scene_id, None, cx)).ok();
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("scene-color-ok").primary().label(tr("Aplicar", "Apply")))),
+            )
+            .on_ok(move |_, _, cx| {
+                let raw = input_ok.read(cx).value().to_string();
+                if raw.trim().is_empty() {
+                    main_ok.update(cx, |m, cx| m.set_scene_color(scene_id, None, cx)).ok();
+                    return true;
+                }
+                if let Some(c) = parse_hex_rgb(&raw) {
+                    main_ok.update(cx, |m, cx| m.set_scene_color(scene_id, Some(c), cx)).ok();
+                    true
+                } else {
+                    false
+                }
+            })
+    });
+}
+
+/// Diálogo de ajustes específicos para la transición activa (dirección en Slide/Swipe,
+/// máscara/suavizado en LumaWipe, vídeo/punto de corte en Stinger).
+pub fn transition_settings(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    use crate::config::{TransitionDirection, TransitionKind};
+    let current = m.config.transition.clone();
+    let main = cx.entity().downgrade();
+    match current.kind {
+        TransitionKind::Slide { direction } | TransitionKind::Swipe { direction } => {
+            let is_slide = matches!(current.kind, TransitionKind::Slide { .. });
+            window.open_dialog(cx, move |dialog, _, _| {
+                let btns = TransitionDirection::ALL.into_iter().map(|dir| {
+                    let main_d = main.clone();
+                    let active = dir == direction;
+                    Button::new(("trans-dir", dir as usize))
+                        .small()
+                        .map(|b| if active { b.primary() } else { b.outline() })
+                        .label(dir.label())
+                        .on_click(move |_, window, cx| {
+                            let kind = if is_slide {
+                                TransitionKind::Slide { direction: dir }
+                            } else {
+                                TransitionKind::Swipe { direction: dir }
+                            };
+                            main_d.update(cx, |m, cx| m.set_transition(Some(kind), None, cx)).ok();
+                            window.close_dialog(cx);
+                        })
+                });
+                dialog
+                    .title(tr("Ajustes de transición", "Transition settings"))
+                    .w(px(380.))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_xs().child(tr("Dirección", "Direction")))
+                            .child(h_flex().gap_2().children(btns)),
+                    )
+                    .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.label(tr("Cerrar", "Close")))))
+            });
+        }
+        TransitionKind::LumaWipe { mask_path, softness } => {
+            let path_in = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(mask_path)
+                    .placeholder(tr("Ruta opcional a PNG/JPG en escala de grises (vacío = gradiente)", "Optional grayscale PNG/JPG path (empty = gradient)"))
+            });
+            let soft_in = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(format!("{:.2}", softness.clamp(0.01, 1.0)))
+                    .placeholder("0.20")
+            });
+            window.open_dialog(cx, move |dialog, _, _| {
+                let (p2, s2, main2) = (path_in.clone(), soft_in.clone(), main.clone());
+                dialog
+                    .title(tr("Ajustes de Barrido Luma", "Luma Wipe settings"))
+                    .w(px(440.))
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(tr("Máscara de luminancia (opcional)", "Luma mask file (optional)")))
+                                    .child(Input::new(&path_in)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(tr("Suavizado (0.01 – 1.00)", "Softness (0.01 – 1.00)")))
+                                    .child(Input::new(&soft_in)),
+                            ),
+                    )
+                    .footer(
+                        DialogFooter::new()
+                            .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                            .child(DialogAction::new().child(Button::new("luma-ok").primary().label(tr("Aplicar", "Apply")))),
+                    )
+                    .on_ok(move |_, _, cx| {
+                        let mask_path = p2.read(cx).value().trim().to_string();
+                        let softness = s2.read(cx).value().trim().parse::<f32>().unwrap_or(0.2).clamp(0.01, 1.0);
+                        main2
+                            .update(cx, |m, cx| {
+                                m.set_transition(Some(TransitionKind::LumaWipe { mask_path, softness }), None, cx);
+                            })
+                            .ok();
+                        true
+                    })
+            });
+        }
+        TransitionKind::Stinger { video_path, transition_point_ms } => {
+            let path_in = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(video_path)
+                    .placeholder(tr("Ruta al archivo de vídeo stinger", "Path to stinger video file"))
+            });
+            let point_in = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(transition_point_ms.to_string())
+                    .placeholder("350")
+            });
+            window.open_dialog(cx, move |dialog, _, _| {
+                let (p2, pt2, main2) = (path_in.clone(), point_in.clone(), main.clone());
+                dialog
+                    .title(tr("Ajustes de Stinger", "Stinger settings"))
+                    .w(px(440.))
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(tr("Archivo de vídeo", "Video file")))
+                                    .child(Input::new(&path_in)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(tr("Punto de transición (ms)", "Transition point (ms)")))
+                                    .child(Input::new(&point_in)),
+                            ),
+                    )
+                    .footer(
+                        DialogFooter::new()
+                            .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                            .child(DialogAction::new().child(Button::new("stinger-ok").primary().label(tr("Aplicar", "Apply")))),
+                    )
+                    .on_ok(move |_, _, cx| {
+                        let video_path = p2.read(cx).value().trim().to_string();
+                        let transition_point_ms = pt2.read(cx).value().trim().parse::<u32>().unwrap_or(350);
+                        main2
+                            .update(cx, |m, cx| {
+                                m.set_transition(
+                                    Some(TransitionKind::Stinger { video_path, transition_point_ms }),
+                                    None,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                        true
+                    })
+            });
+        }
+        _ => {}
+    }
+}
+
 // ---------- Propiedades de una fuente ----------
 
 struct SourceEditor {
@@ -378,8 +809,20 @@ struct SourceEditor {
     _screens_task: Option<Task<()>>,
     cameras: Option<Rc<[DeviceInfo]>>,
     cameras_task: Option<Task<()>>,
+    /// Dispositivos de fuente de audio cacheados fuera de `render()`.
+    audio_source_devices: Vec<::platform::audio_sources::AudioSourceDevice>,
+    _audio_devices_task: Option<Task<()>>,
+    /// Capacidades V4L2 cacheadas fuera de `render()` (Linux).
+    #[cfg(target_os = "linux")]
+    camera_caps: Option<::platform::camera_config::CameraCapabilities>,
+    #[cfg(target_os = "linux")]
+    _camera_caps_task: Option<Task<()>>,
+    /// Fuentes del sistema cacheadas fuera de `render()`.
+    system_fonts: Vec<String>,
+    _fonts_task: Option<Task<()>>,
     chat: Option<ChatFields>,
     alerts: Option<AlertFields>,
+    obs_props: Option<Entity<super::obs_properties::ObsPropertiesView>>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -693,6 +1136,73 @@ impl SourceEditor {
                 .ok();
             })
         });
+        let obs_props = match &source.kind {
+            SourceKind::ObsPlugin(cfg) => {
+                let main_obs = main.clone();
+                let source_id = id;
+                let cb: super::obs_properties::OnObsSettingsChange = Rc::new(move |new_val, _, cx| {
+                    let _ = main_obs.update(cx, |m, cx| {
+                        if let Some(SourceKind::ObsPlugin(obs_cfg)) = m.source_mut(source_id).map(|s| &mut s.kind) {
+                            obs_cfg.set_settings_value(&new_val);
+                            m.scene_changed(cx);
+                        }
+                    });
+                });
+                Some(cx.new(|cx| {
+                    super::obs_properties::ObsPropertiesView::new(
+                        cfg.obs_id.clone(),
+                        cfg.settings_value(),
+                        cb,
+                        window,
+                        cx,
+                    )
+                }))
+            }
+            _ => None,
+        };
+        let audio_devices_task = match &source.kind {
+            SourceKind::AudioSource(cfg) => {
+                let backend = cfg.backend.to_platform();
+                let load = cx.background_spawn(async move {
+                    ::platform::audio_sources::list_audio_source_devices(backend)
+                });
+                Some(cx.spawn(async move |this, cx| {
+                    let devices = load.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.audio_source_devices = devices;
+                        cx.notify();
+                    });
+                }))
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let camera_caps_task = match &source.kind {
+            SourceKind::Camera { device_id, .. } if source.camera_settings.backend == CameraBackendConfig::V4l2 => {
+                let dev = device_id.clone();
+                let load = cx.background_spawn(async move {
+                    ::platform::camera_config::query_camera_capabilities(&dev)
+                });
+                Some(cx.spawn(async move |this, cx| {
+                    let caps = load.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.camera_caps = Some(caps);
+                        cx.notify();
+                    });
+                }))
+            }
+            _ => None,
+        };
+        let fonts_task = matches!(source.kind, SourceKind::Text { .. }).then(|| {
+            let load = cx.background_spawn(async { ::platform::text::list_system_fonts() });
+            cx.spawn(async move |this, cx| {
+                let fonts = load.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.system_fonts = fonts;
+                    cx.notify();
+                });
+            })
+        });
         Self {
             main,
             source_id: id,
@@ -711,8 +1221,17 @@ impl SourceEditor {
             _screens_task: screens_task,
             cameras: None,
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
+            audio_source_devices: Vec::new(),
+            _audio_devices_task: audio_devices_task,
+            #[cfg(target_os = "linux")]
+            camera_caps: None,
+            #[cfg(target_os = "linux")]
+            _camera_caps_task: camera_caps_task,
+            system_fonts: Vec::new(),
+            _fonts_task: fonts_task,
             chat,
             alerts,
+            obs_props,
             _ticker: ticker,
             _subs: subs,
         }
@@ -1336,6 +1855,841 @@ impl SourceEditor {
         cx.notify();
     }
 
+    fn update_media_options(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut MediaOptions)) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(src) = m.source_mut(id) {
+                    edit(&mut src.media_options);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn update_camera_settings(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut CameraSettings)) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(src) = m.source_mut(id) {
+                    edit(&mut src.camera_settings);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn update_text_style(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut TextStyle)) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(src) = m.source_mut(id) {
+                    edit(&mut src.text_style);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn update_audio_source(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut AudioSourceConfig)) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::AudioSource(cfg)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(cfg);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn update_slideshow(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut SlideShowConfig)) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::ImageSlideShow(cfg)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(cfg);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_camera_control(&mut self, dev: String, cid: u32, val: i32, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move {
+            ::platform::camera_config::set_camera_control(&dev, cid, val);
+            ::platform::camera_config::query_camera_capabilities(&dev)
+        });
+        self._camera_caps_task = Some(cx.spawn(async move |this, cx| {
+            let caps = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.camera_caps = Some(caps);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn audio_source_rows(&self, cfg: &AudioSourceConfig, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let backend = cfg.backend;
+        let devices = self.audio_source_devices.clone();
+        let current_label = if cfg.device_label.is_empty() {
+            cfg.device_id.clone()
+        } else {
+            cfg.device_label.clone()
+        };
+        let entity = cx.entity().downgrade();
+        let dev_picker = Button::new("audio-src-dev")
+            .small()
+            .outline()
+            .label(if current_label.is_empty() { tr("Predeterminado", "Default").to_string() } else { current_label })
+            .dropdown_menu(move |mut menu, _, _| {
+                if devices.is_empty() {
+                    menu = menu.item(PopupMenuItem::new(tr("Predeterminado", "Default")).disabled(true));
+                } else {
+                    for dev in &devices {
+                        let e = entity.clone();
+                        let id = dev.id.clone();
+                        let name = dev.name.clone();
+                        menu = menu.item(PopupMenuItem::new(dev.name.clone()).on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.update_audio_source(cx, |c| {
+                                    c.device_id = id.clone();
+                                    c.device_label = name.clone();
+                                });
+                            })
+                            .ok();
+                        }));
+                    }
+                }
+                menu
+            });
+        let vol_pct = (cfg.volume * 100.0).round() as i32;
+        let muted = cfg.muted;
+        let vol_presets = h_flex().gap_1().children([0, 25, 50, 75, 100, 150, 200].into_iter().map(|pct| {
+            Button::new(("asrc-vol", pct as usize))
+                .xsmall()
+                .ghost()
+                .selected(vol_pct == pct)
+                .label(format!("{pct}%"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_audio_source(cx, |c| c.volume = pct as f32 / 100.0);
+                }))
+        }));
+        vec![
+            row(tr("Backend", "Backend"), div().text_xs().child(backend.label()), app),
+            row(tr("Dispositivo / App", "Device / App"), dev_picker, app),
+            row(
+                tr("Volumen", "Volume"),
+                v_flex()
+                    .gap_2()
+                    .child(vol_presets)
+                    .child(
+                        Switch::new("asrc-mute")
+                            .small()
+                            .label(tr("Silenciar", "Mute"))
+                            .checked(muted)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_audio_source(cx, |c| c.muted = on);
+                            })),
+                    ),
+                app,
+            ),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn camera_extra_rows(&self, device_id: &str, settings: &CameraSettings, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let mut rows = Vec::new();
+        let backend_label = match settings.backend {
+            CameraBackendConfig::V4l2 => "V4L2",
+            CameraBackendConfig::PipeWire => "PipeWire (BETA)",
+        };
+        rows.push(row(tr("Backend", "Backend"), div().text_xs().child(backend_label), app));
+        if settings.backend == CameraBackendConfig::V4l2 {
+            let fmt_bar = h_flex().gap_1().children(CameraFormatConfig::ALL.into_iter().map(|fmt| {
+                Button::new(("cam-fmt", fmt as usize))
+                    .xsmall()
+                    .ghost()
+                    .selected(settings.format == fmt)
+                    .label(fmt.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_camera_settings(cx, |s| s.format = fmt);
+                    }))
+            }));
+            rows.push(row(tr("Formato", "Pixel Format"), fmt_bar, app));
+
+            let res_presets: &[(Option<(u32, u32)>, &str)] = &[
+                (None, "Auto"),
+                (Some((1920, 1080)), "1080p"),
+                (Some((1280, 720)), "720p"),
+                (Some((640, 480)), "480p"),
+            ];
+            let cur_res = settings.width.zip(settings.height);
+            let res_bar = h_flex().gap_1().children(res_presets.iter().enumerate().map(|(i, &(r, lbl))| {
+                Button::new(("cam-res", i))
+                    .xsmall()
+                    .ghost()
+                    .selected(cur_res == r)
+                    .label(lbl)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_camera_settings(cx, |s| {
+                            s.width = r.map(|x| x.0);
+                            s.height = r.map(|x| x.1);
+                        });
+                    }))
+            }));
+            rows.push(row(tr("Resolución", "Resolution"), res_bar, app));
+
+            let fps_presets: &[Option<u32>] = &[None, Some(60), Some(30), Some(24)];
+            let fps_bar = h_flex().gap_1().children(fps_presets.iter().enumerate().map(|(i, &f)| {
+                let lbl = f.map_or_else(|| "Auto".into(), |v| format!("{v} fps"));
+                Button::new(("cam-fps", i))
+                    .xsmall()
+                    .ghost()
+                    .selected(settings.fps == f)
+                    .label(lbl)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_camera_settings(cx, |s| s.fps = f);
+                    }))
+            }));
+            rows.push(row("FPS", fps_bar, app));
+
+            if let Some(caps) = &self.camera_caps && !caps.controls.is_empty() {
+                let dev_owned = device_id.to_string();
+                let ctrl_list = v_flex().gap_1().children(caps.controls.iter().take(4).map(|ctrl| {
+                    let dev = dev_owned.clone();
+                    let cid = ctrl.id;
+                    let step = ((ctrl.max - ctrl.min) / 10).max(ctrl.step).max(1);
+                    let down_val = (ctrl.current - step).max(ctrl.min);
+                    let up_val = (ctrl.current + step).min(ctrl.max);
+                    let def_val = ctrl.default;
+                    let dev2 = dev.clone();
+                    let dev3 = dev.clone();
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_xs().w(px(120.)).child(ctrl.name.clone()))
+                        .child(Button::new(("cctrl-dn", cid as usize)).xsmall().outline().label("-").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_camera_control(dev.clone(), cid, down_val, cx);
+                            }),
+                        ))
+                        .child(div().text_xs().w(px(40.)).child(format!("{}", ctrl.current)))
+                        .child(Button::new(("cctrl-up", cid as usize)).xsmall().outline().label("+").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_camera_control(dev2.clone(), cid, up_val, cx);
+                            }),
+                        ))
+                        .child(Button::new(("cctrl-rst", cid as usize)).xsmall().ghost().label(tr("Def", "Def")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_camera_control(dev3.clone(), cid, def_val, cx);
+                            }),
+                        ))
+                }));
+                rows.push(row(tr("Controles V4L2", "V4L2 Controls"), ctrl_list, app));
+            }
+        }
+        rows
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn camera_extra_rows(&self, _device_id: &str, _settings: &CameraSettings, _cx: &mut Context<Self>) -> Vec<Div> {
+        Vec::new()
+    }
+
+    fn video_extra_rows(&self, path: &str, opts: &MediaOptions, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let path_play = path.to_string();
+        let path_pause = path.to_string();
+        let path_restart = path.to_string();
+        let path_back = path.to_string();
+        let path_fwd = path.to_string();
+        let state = self.main.read_with(cx, |m, _| m.engine.media_state(path)).ok().flatten();
+        let is_paused = state.is_some_and(|(paused, _, _)| paused);
+        let pos_secs = state.map_or(0.0, |(_, pos, _)| pos);
+        let dur_secs = state.map_or(0.0, |(_, _, dur)| dur);
+        let fmt_time = |secs: f64| {
+            let s = secs.max(0.0).floor() as u64;
+            format!("{:02}:{:02}", s / 60, s % 60)
+        };
+        let is_live = crate::engine::media::is_network_url(path);
+        let time_label = if is_live && dur_secs <= 0.0 {
+            "LIVE".to_string()
+        } else if dur_secs > 0.0 {
+            format!("{} / {}", fmt_time(pos_secs), fmt_time(dur_secs))
+        } else {
+            fmt_time(pos_secs)
+        };
+        let transport = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("media-play")
+                    .xsmall()
+                    .outline()
+                    .selected(!is_paused && state.is_some())
+                    .label(tr("Reproducir", "Play"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.main.update(cx, |m, _| m.engine.media_play(&path_play)).ok();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("media-pause")
+                    .xsmall()
+                    .outline()
+                    .selected(is_paused)
+                    .label(tr("Pausar", "Pause"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.main.update(cx, |m, _| m.engine.media_pause(&path_pause)).ok();
+                        cx.notify();
+                    })),
+            )
+            .child(Button::new("media-restart").xsmall().outline().label(tr("Reiniciar", "Restart")).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.main.update(cx, |m, _| m.engine.media_restart(&path_restart)).ok();
+                    cx.notify();
+                }),
+            ))
+            .child(Button::new("media-back10").xsmall().outline().label("-10s").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.main
+                        .update(cx, |m, _| m.engine.media_seek(&path_back, (pos_secs - 10.0).max(0.0)))
+                        .ok();
+                    cx.notify();
+                },
+            )))
+            .child(Button::new("media-fwd10").xsmall().outline().label("+10s").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.main.update(cx, |m, _| m.engine.media_seek(&path_fwd, pos_secs + 10.0)).ok();
+                    cx.notify();
+                },
+            )))
+            .child(div().text_xs().ml_1().child(time_label));
+        let scrubber = (dur_secs > 0.0).then(|| {
+            let filled_steps = ((pos_secs / dur_secs).clamp(0.0, 1.0) * 24.0).round() as usize;
+            let theme_sec = app.theme().secondary;
+            h_flex().w_full().h(px(14.)).items_center().gap(px(1.)).children((1..=24usize).map(|step| {
+                let target_secs = (step as f64 / 24.0) * dur_secs;
+                let path_seek = path.to_string();
+                div()
+                    .id(("media-scrub", step))
+                    .flex_1()
+                    .h(px(6.))
+                    .rounded_xs()
+                    .cursor_pointer()
+                    .bg(if step <= filled_steps { palette::accent() } else { theme_sec })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.main.update(cx, |m, _| m.engine.media_seek(&path_seek, target_secs)).ok();
+                        cx.notify();
+                    }))
+            }))
+        });
+        let transport_block = v_flex().gap_1p5().child(transport).children(scrubber);
+        let speed_bar = h_flex().gap_1().children([50u32, 75, 100, 125, 150, 200].into_iter().map(|sp| {
+            Button::new(("media-spd", sp as usize))
+                .xsmall()
+                .ghost()
+                .selected(opts.speed_percent == sp)
+                .label(format!("{sp}%"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_media_options(cx, |o| o.speed_percent = sp);
+                }))
+        }));
+        vec![
+            row(tr("Transporte", "Transport"), transport_block, app),
+            row(tr("Velocidad", "Speed"), speed_bar, app),
+            row(
+                tr("Opciones", "Options"),
+                h_flex()
+                    .gap_4()
+                    .child(
+                        Switch::new("media-hw")
+                            .small()
+                            .label(tr("Decodificación hardware", "Hardware decode"))
+                            .checked(opts.hw_decode)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_media_options(cx, |o| o.hw_decode = on);
+                            })),
+                    )
+                    .child(
+                        Switch::new("media-restart-act")
+                            .small()
+                            .label(tr("Reiniciar al activar", "Restart on activate"))
+                            .checked(opts.restart_on_activate)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_media_options(cx, |o| o.restart_on_activate = on);
+                            })),
+                    ),
+                app,
+            ),
+        ]
+    }
+
+    fn slideshow_rows(&self, cfg: &SlideShowConfig, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let cfg_prev = cfg.clone();
+        let cfg_pause = cfg.clone();
+        let cfg_next = cfg.clone();
+        let cfg_restart = cfg.clone();
+
+        let add_files = Button::new("ss-add-files").xsmall().outline().label(tr("Añadir imágenes…", "Add Files…")).on_click(
+            cx.listener(|_this, _, _, cx| {
+                let prompt = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(tr("Seleccionar imágenes", "Select images").into()),
+                });
+                cx.spawn(async move |entity, cx| {
+                    let Ok(Ok(Some(paths))) = prompt.await else { return };
+                    entity
+                        .update(cx, |this, cx| {
+                            this.update_slideshow(cx, |c| {
+                                for p in paths {
+                                    let s = p.to_string_lossy().to_string();
+                                    if !c.paths.contains(&s) {
+                                        c.paths.push(s);
+                                    }
+                                }
+                            });
+                        })
+                        .ok();
+                })
+                .detach();
+            }),
+        );
+        let add_folder = Button::new("ss-add-dir").xsmall().outline().label(tr("Añadir carpeta…", "Add Folder…")).on_click(
+            cx.listener(|_this, _, _, cx| {
+                let prompt = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(tr("Seleccionar carpeta de imágenes", "Select image folder").into()),
+                });
+                cx.spawn(async move |entity, cx| {
+                    let Ok(Ok(Some(paths))) = prompt.await else { return };
+                    let Some(dir) = paths.into_iter().next() else { return };
+                    entity
+                        .update(cx, |this, cx| {
+                            let s = dir.to_string_lossy().to_string();
+                            this.update_slideshow(cx, |c| {
+                                if !c.paths.contains(&s) {
+                                    c.paths.push(s);
+                                }
+                            });
+                        })
+                        .ok();
+                })
+                .detach();
+            }),
+        );
+
+        let list = v_flex().gap_1().children(cfg.paths.iter().enumerate().map(|(i, p)| {
+            h_flex()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().truncate().child(p.clone()))
+                .child(Button::new(("ss-rm", i)).xsmall().ghost().label("×").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.update_slideshow(cx, |c| {
+                            if i < c.paths.len() {
+                                c.paths.remove(i);
+                            }
+                        });
+                    },
+                )))
+        }));
+
+        let trans_bar = h_flex().gap_1().children(SlideTransition::ALL.into_iter().map(|tr_kind| {
+            Button::new(("ss-tr", tr_kind as usize))
+                .xsmall()
+                .ghost()
+                .selected(cfg.transition == tr_kind)
+                .label(tr_kind.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_slideshow(cx, |c| c.transition = tr_kind);
+                }))
+        }));
+
+        let dur_bar = h_flex().gap_1().children([3000u32, 5000, 8000, 12000, 20000].into_iter().map(|ms| {
+            Button::new(("ss-dur", ms as usize))
+                .xsmall()
+                .ghost()
+                .selected(cfg.slide_duration_ms == ms)
+                .label(format!("{}s", ms / 1000))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_slideshow(cx, |c| c.slide_duration_ms = ms);
+                }))
+        }));
+
+        let vis_bar = h_flex().gap_1().children(SlideVisibilityBehavior::ALL.into_iter().map(|vb| {
+            Button::new(("ss-vis", vb as usize))
+                .xsmall()
+                .ghost()
+                .selected(cfg.visibility_behavior == vb)
+                .label(match vb {
+                    SlideVisibilityBehavior::StopRestart => tr("Reiniciar", "Restart"),
+                    SlideVisibilityBehavior::PauseUnpause => tr("Pausar", "Pause"),
+                    SlideVisibilityBehavior::AlwaysPlay => tr("Siempre", "Always"),
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_slideshow(cx, |c| c.visibility_behavior = vb);
+                }))
+        }));
+
+        let controls = h_flex()
+            .gap_1()
+            .child(Button::new("ss-prev").xsmall().outline().label("◀").on_click(cx.listener(move |this, _, _, cx| {
+                this.main.update(cx, |m, _| m.engine.slideshow_prev(&cfg_prev)).ok();
+            })))
+            .child(Button::new("ss-pause").xsmall().outline().label("⏯").on_click(cx.listener(move |this, _, _, cx| {
+                this.main.update(cx, |m, _| m.engine.slideshow_toggle_pause(&cfg_pause)).ok();
+            })))
+            .child(Button::new("ss-next").xsmall().outline().label("▶").on_click(cx.listener(move |this, _, _, cx| {
+                this.main.update(cx, |m, _| m.engine.slideshow_next(&cfg_next)).ok();
+            })))
+            .child(Button::new("ss-rst").xsmall().outline().label("↺").on_click(cx.listener(move |this, _, _, cx| {
+                this.main.update(cx, |m, _| m.engine.slideshow_restart(&cfg_restart)).ok();
+            })));
+
+        vec![
+            row(
+                tr("Archivos", "Images"),
+                v_flex().gap_2().child(h_flex().gap_2().child(add_files).child(add_folder)).child(list),
+                app,
+            ),
+            row(tr("Transición", "Transition"), trans_bar, app),
+            row(tr("Duración", "Slide Time"), dur_bar, app),
+            row(
+                tr("Opciones", "Options"),
+                h_flex()
+                    .gap_4()
+                    .child(Switch::new("ss-loop").small().label(tr("Bucle", "Loop")).checked(cfg.looping).on_change(
+                        cx.listener(|this, on: &bool, _, cx| {
+                            let on = *on;
+                            this.update_slideshow(cx, |c| c.looping = on);
+                        }),
+                    ))
+                    .child(
+                        Switch::new("ss-rand")
+                            .small()
+                            .label(tr("Aleatorio", "Randomize"))
+                            .checked(cfg.randomize)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_slideshow(cx, |c| c.randomize = on);
+                            })),
+                    ),
+                app,
+            ),
+            row(tr("Al ocultarse", "Visibility"), vis_bar, app),
+            row(tr("Controles", "Controls"), controls, app),
+        ]
+    }
+
+    fn nested_scene_rows(&self, current_scene_id: u64, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let (active_id, scenes): (u64, Vec<(u64, String)>) = self
+            .main
+            .read_with(cx, |m, _| {
+                (m.config.active_scene().id, m.config.scenes.iter().map(|s| (s.id, s.name.clone())).collect())
+            })
+            .unwrap_or_default();
+        let current_name = scenes
+            .iter()
+            .find(|(id, _)| *id == current_scene_id)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| tr("Seleccionar escena", "Select scene").into());
+        let entity = cx.entity().downgrade();
+        let id = self.source_id;
+        let picker = Button::new("nested-scene-pick").small().outline().label(current_name).dropdown_menu(
+            move |mut menu, _, _| {
+                for (sid, sname) in &scenes {
+                    if *sid == active_id {
+                        continue;
+                    }
+                    let e = entity.clone();
+                    let sid = *sid;
+                    menu = menu.item(PopupMenuItem::new(sname.clone()).on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.main
+                                .update(cx, |m, cx| {
+                                    if let Some(SourceKind::Scene { scene_id }) = m.source_mut(id).map(|s| &mut s.kind) {
+                                        *scene_id = sid;
+                                        m.scene_changed(cx);
+                                    }
+                                })
+                                .ok();
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                }
+                menu
+            },
+        );
+        vec![row(tr("Escena anidada", "Nested Scene"), picker, app)]
+    }
+
+    fn text_style_rows(&self, style: &TextStyle, cx: &mut Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let fonts = self.system_fonts.clone();
+        let font_label = style
+            .font_family
+            .clone()
+            .unwrap_or_else(|| tr("Predeterminada del sistema", "System Default").into());
+        let entity = cx.entity().downgrade();
+        let font_picker = Button::new("txt-font-pick").small().outline().label(font_label).dropdown_menu(
+            move |mut menu, _, _| {
+                let e0 = entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(tr("Predeterminada del sistema", "System Default")).on_click(move |_, _, cx| {
+                        e0.update(cx, |this, cx| this.update_text_style(cx, |s| s.font_family = None)).ok();
+                    }),
+                );
+                for fam in fonts.iter().take(40) {
+                    let e = entity.clone();
+                    let fam_c = fam.clone();
+                    menu = menu.item(PopupMenuItem::new(fam.clone()).on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.update_text_style(cx, |s| s.font_family = Some(fam_c.clone())))
+                            .ok();
+                    }));
+                }
+                menu
+            },
+        );
+
+        let align_bar = h_flex().gap_1().children(TextAlignConfig::ALL.into_iter().map(|al| {
+            Button::new(("txt-al", al as usize))
+                .xsmall()
+                .ghost()
+                .selected(style.align == al)
+                .label(al.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_text_style(cx, |s| s.align = al);
+                }))
+        }));
+
+        let browse_txt = Button::new("txt-file-pick").xsmall().outline().label(tr("Elegir archivo…", "Browse File…")).on_click(
+            cx.listener(|_this, _, _, cx| {
+                let prompt = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(tr("Seleccionar archivo de texto", "Select text file").into()),
+                });
+                cx.spawn(async move |entity, cx| {
+                    let Ok(Ok(Some(paths))) = prompt.await else { return };
+                    let Some(p) = paths.into_iter().next() else { return };
+                    entity
+                        .update(cx, |this, cx| {
+                            this.update_text_style(cx, |s| {
+                                s.read_from_file = true;
+                                s.file_path = Some(p.to_string_lossy().to_string());
+                            });
+                        })
+                        .ok();
+                })
+                .detach();
+            }),
+        );
+
+        vec![
+            row(
+                tr("Tipografía", "Font"),
+                h_flex()
+                    .gap_2()
+                    .child(font_picker)
+                    .child(Switch::new("txt-bold").small().label(tr("Negrita", "Bold")).checked(style.bold).on_change(
+                        cx.listener(|this, on: &bool, _, cx| {
+                            let on = *on;
+                            this.update_text_style(cx, |s| s.bold = on);
+                        }),
+                    ))
+                    .child(
+                        Switch::new("txt-italic")
+                            .small()
+                            .label(tr("Cursiva", "Italic"))
+                            .checked(style.italic)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_text_style(cx, |s| s.italic = on);
+                            })),
+                    ),
+                app,
+            ),
+            row(tr("Alineación", "Alignment"), align_bar, app),
+            row(
+                tr("Ajuste de línea", "Word Wrap"),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Switch::new("txt-wrap")
+                            .small()
+                            .label(tr("Activar", "Enable"))
+                            .checked(style.word_wrap)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_text_style(cx, |s| s.word_wrap = on);
+                            })),
+                    )
+                    .children([400u32, 800, 1200, 1600].into_iter().map(|w| {
+                        Button::new(("txt-ww", w as usize))
+                            .xsmall()
+                            .ghost()
+                            .selected(style.wrap_width == w)
+                            .label(format!("{w}px"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_text_style(cx, |s| s.wrap_width = w);
+                            }))
+                    })),
+                app,
+            ),
+            row(
+                tr("Contorno", "Outline"),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Switch::new("txt-outline")
+                                    .small()
+                                    .label(tr("Activar", "Enable"))
+                                    .checked(style.outline)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.update_text_style(cx, |s| s.outline = on);
+                                    })),
+                            )
+                            .when(style.outline, |el| {
+                                el.children([2.0f32, 4.0, 6.0, 8.0, 12.0].into_iter().map(|sz| {
+                                    Button::new(("txt-out-sz", sz as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .selected((style.outline_size - sz).abs() < 0.5)
+                                        .label(format!("{}px", sz as u32))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_text_style(cx, |s| s.outline_size = sz);
+                                        }))
+                                }))
+                            }),
+                    )
+                    .when(style.outline, |el| {
+                        let swatches: &[u32] = &[0x000000, 0xFFFFFF, 0xFF3B30, 0x0A84FF, 0x30D158, 0xFFD60A, 0x7C6CFF];
+                        el.child(h_flex().gap_1().items_center().children(swatches.iter().enumerate().map(
+                            |(i, &c)| {
+                                div()
+                                    .id(("txt-out-col", i))
+                                    .size(px(16.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(rgb(c))
+                                    .border_2()
+                                    .border_color(if style.outline_rgb == c {
+                                        palette::accent()
+                                    } else {
+                                        app.theme().border
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_text_style(cx, |s| s.outline_rgb = c);
+                                    }))
+                            },
+                        )))
+                    }),
+                app,
+            ),
+            row(
+                tr("Sombra", "Drop Shadow"),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Switch::new("txt-shadow")
+                                    .small()
+                                    .label(tr("Activar", "Enable"))
+                                    .checked(style.drop_shadow)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.update_text_style(cx, |s| s.drop_shadow = on);
+                                    })),
+                            )
+                            .when(style.drop_shadow, |el| {
+                                el.children([2.0f32, 4.0, 6.0, 10.0].into_iter().map(|off| {
+                                    Button::new(("txt-sh-off", off as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .selected((style.shadow_offset_x - off).abs() < 0.5)
+                                        .label(format!("{}px", off as u32))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_text_style(cx, |s| {
+                                                s.shadow_offset_x = off;
+                                                s.shadow_offset_y = off;
+                                            });
+                                        }))
+                                }))
+                            }),
+                    )
+                    .when(style.drop_shadow, |el| {
+                        let swatches: &[u32] = &[0x000000, 0x1C1C1E, 0x0A84FF, 0x7C6CFF, 0xFF3B30];
+                        el.child(h_flex().gap_1().items_center().children(swatches.iter().enumerate().map(
+                            |(i, &c)| {
+                                div()
+                                    .id(("txt-sh-col", i))
+                                    .size(px(16.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(rgb(c))
+                                    .border_2()
+                                    .border_color(if style.shadow_rgb == c {
+                                        palette::accent()
+                                    } else {
+                                        app.theme().border
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_text_style(cx, |s| s.shadow_rgb = c);
+                                    }))
+                            },
+                        )))
+                    }),
+                app,
+            ),
+            row(
+                tr("Leer de archivo", "Read from File"),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Switch::new("txt-file-mode")
+                            .small()
+                            .checked(style.read_from_file)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_text_style(cx, |s| s.read_from_file = on);
+                            })),
+                    )
+                    .child(browse_txt)
+                    .when_some(style.file_path.as_ref(), |el, fp| el.child(div().text_xs().truncate().child(fp.clone()))),
+                app,
+            ),
+        ]
+    }
+
     /// Cambia la pantalla capturada. Si la fuente se llamaba como la pantalla
     /// anterior, pasa a llamarse como la nueva.
     fn set_screen(&mut self, screen_id: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1346,14 +2700,17 @@ impl SourceEditor {
             .main
             .update(cx, |m, cx| {
                 let source = m.source_mut(id)?;
-                let SourceKind::Display { display_id, uuid, .. } = &mut source.kind else { return None };
+                let SourceKind::Display { display_id, uuid, restore_token, .. } = &mut source.kind else { return None };
                 let chosen = screens.iter().find(|s| s.id == screen_id).and_then(|s| s.uuid.clone());
                 if *display_id == screen_id && *uuid == chosen {
                     return None;
                 }
                 let previous = screens.iter().find(|s| s.is(*display_id, uuid.as_deref())).map(|s| s.title.clone());
+                devices::clear_portal_restore_token(false, *display_id);
+                devices::clear_portal_restore_token(false, screen_id);
                 *display_id = screen_id;
                 *uuid = chosen;
+                *restore_token = None;
                 let renamed = title_of(screen_id).filter(|_| previous.as_deref() == Some(source.name.as_str()));
                 if let Some(name) = &renamed {
                     source.name = name.clone();
@@ -1380,6 +2737,44 @@ impl SourceEditor {
             })
             .ok();
         cx.notify();
+    }
+
+    fn change_portal_window(&mut self, cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::Window { window_id, restore_token, .. }) =
+                    m.source_mut(id).map(|s| &mut s.kind)
+                {
+                    devices::clear_portal_restore_token(true, *window_id);
+                    *window_id = next_portal_window_id();
+                    *restore_token = None;
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn window_row(&self, title: &str, cx: &Context<Self>) -> Div {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let btn = Button::new("change-portal-window")
+            .outline()
+            .small()
+            .label(tr("Cambiar ventana…", "Change Window…"))
+            .on_click(cx.listener(|this, _, _, cx| this.change_portal_window(cx)));
+        row(
+            tr("Ventana", "Window"),
+            v_flex()
+                .gap_1()
+                .child(h_flex().gap_3().items_center().child(btn).child(div().text_xs().text_color(muted).child(title.to_string())))
+                .child(div().text_xs().text_color(muted).child(tr(
+                    "Abre el selector nativo de XDG Desktop Portal para elegir otra ventana de Wayland.",
+                    "Opens the native XDG Desktop Portal picker to choose another Wayland window.",
+                ))),
+            app,
+        )
     }
 
     fn load_cameras(cx: &mut Context<Self>) -> Task<()> {
@@ -1788,10 +3183,20 @@ fn color_row(label: &'static str, state: &Entity<InputState>, cx: &App) -> Div {
     row(label, color_input(state, cx), cx)
 }
 
-fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+fn row(label: &'static str, control: impl IntoElement, _cx: &App) -> Div {
+    let p = super::theme::current();
     h_flex()
         .gap_3()
-        .child(div().w(px(96.)).flex_none().text_sm().text_color(cx.theme().muted_foreground).child(label))
+        .items_center()
+        .child(
+            div()
+                .w(px(100.))
+                .flex_none()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(label),
+        )
         .child(div().flex_1().min_w_0().child(control))
 }
 
@@ -1810,7 +3215,7 @@ impl Render for SourceEditor {
         let crop_hint = match native {
             Some(n) => {
                 let (vw, vh) = crop.visible(n);
-                format!("Original {:.0}×{:.0} · visible {vw:.0}×{vh:.0}", n.0, n.1)
+                trf!("Original {:.0}×{:.0} · visible {vw:.0}×{vh:.0}", "Original {:.0}×{:.0} · visible {vw:.0}×{vh:.0}", n.0, n.1)
             }
             None => tr("Esperando la primera imagen de la fuente…", "Waiting for the source's first frame…").to_string(),
         };
@@ -1838,140 +3243,301 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
+        let audio_src_rows = match kind {
+            Some(SourceKind::AudioSource(cfg)) => self.audio_source_rows(cfg, cx),
+            _ => Vec::new(),
+        };
+        let slideshow_rows = match kind {
+            Some(SourceKind::ImageSlideShow(cfg)) => self.slideshow_rows(cfg, cx),
+            _ => Vec::new(),
+        };
+        let nested_scene_rows = match kind {
+            Some(SourceKind::Scene { scene_id }) => self.nested_scene_rows(*scene_id, cx),
+            _ => Vec::new(),
+        };
+        let obs_plugin_rows = self
+            .obs_props
+            .as_ref()
+            .map(|view| vec![view.clone().into_any_element()])
+            .unwrap_or_default();
+        let camera_extra_rows = match (&current, kind) {
+            (Some(src), Some(SourceKind::Camera { device_id })) => {
+                self.camera_extra_rows(device_id, &src.camera_settings, cx)
+            }
+            _ => Vec::new(),
+        };
+        let video_extra_rows = match (&current, kind) {
+            (Some(src), Some(SourceKind::Video { path, .. })) => self.video_extra_rows(path, &src.media_options, cx),
+            _ => Vec::new(),
+        };
+        let text_style_rows = match (&current, kind) {
+            (Some(src), Some(SourceKind::Text { .. })) => self.text_style_rows(&src.text_style, cx),
+            _ => Vec::new(),
+        };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
-            Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
+            Some(SourceKind::Display { display_id, show_cursor, uuid, .. }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
+            }
+            Some(SourceKind::Window { title, .. }) if devices::uses_portal_window_picker() => {
+                Some(self.window_row(title, cx))
             }
             _ => None,
         };
+        let obs_vfilter_row = current.as_ref().filter(|s| s.kind.supports_effects()).map(|s| {
+            let count = s.obs_video_filters.iter().filter(|f| f.enabled).count();
+            let main = self.main.clone();
+            let sid = self.source_id;
+            let label = if count > 0 {
+                trf!("Filtros de vídeo OBS ({count})…", "OBS Video Filters ({count})…")
+            } else {
+                tr("Filtros de vídeo OBS…", "OBS Video Filters…").to_string()
+            };
+            row(
+                tr("Filtros OBS", "OBS Filters"),
+                Button::new("open-obs-video-filters")
+                    .outline()
+                    .xsmall()
+                    .icon(gpui_kit::component::IconName::Settings2)
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        let _ = main.update(cx, |m, cx| super::video_filters::open(m, sid, window, cx));
+                    }),
+                cx,
+            )
+        });
+        let p = super::theme::current();
         let app: &App = cx;
-        v_flex()
-            .gap_3()
-            .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
-            .children(device_row)
-            .children(countdown_rows)
-            .children(chat_rows)
-            .children(alert_rows)
-            .when_some(self.text.as_ref(), |el, text| el.child(row(tr("Texto", "Text"), Input::new(text), app)))
-            .when(!is_countdown, |el| {
-                el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
-                    .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))
-            })
-            .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))
-            .children(browser_rows)
-            .when_some(video, |el, (looping, muted)| {
-                el.child(row(
-                    tr("Reproducción", "Playback"),
-                    h_flex()
-                        .gap_4()
-                        .child(Switch::new("video-loop").small().label(tr("Repetir en bucle", "Loop")).checked(looping).on_change(
-                            cx.listener(move |this, on: &bool, _, cx| {
-                                let on = *on;
-                                this.update_video(cx, |looping, _| *looping = on);
-                            }),
-                        ))
-                        .child(Switch::new("video-mute").small().label(tr("Silenciar audio", "Mute audio")).checked(muted).on_change(
-                            cx.listener(move |this, on: &bool, _, cx| {
-                                let on = *on;
-                                this.update_video(cx, |_, muted| *muted = on);
-                            }),
-                        )),
-                    app,
-                ))
-            })
-            .child(row(
-                tr("Posición", "Position"),
-                h_flex().gap_2().child(Input::new(&self.rect[0]).prefix(div().text_xs().child("X"))).child(
-                    Input::new(&self.rect[1]).prefix(div().text_xs().child("Y")),
-                ),
-                app,
-            ))
-            .child(row(
-                tr("Tamaño", "Size"),
-                h_flex().gap_2().child(Input::new(&self.rect[2]).prefix(div().text_xs().child(tr("An", "W")))).child(
-                    Input::new(&self.rect[3]).prefix(div().text_xs().child(tr("Al", "H"))),
-                ),
-                app,
-            ))
-            .when_some(self.crop.as_ref(), |el, [left, top, right, bottom]| {
-                let muted = app.theme().muted_foreground;
-                el.child(row(
-                    tr("Recorte (px)", "Crop (px)"),
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Input::new(left).prefix(div().text_xs().child(tr("Izq", "L"))))
-                                .child(Input::new(top).prefix(div().text_xs().child(tr("Arr", "T"))))
-                                .child(Input::new(right).prefix(div().text_xs().child(tr("Der", "R"))))
-                                .child(Input::new(bottom).prefix(div().text_xs().child(tr("Abj", "B")))),
+
+        let general_card = super::components::bento_card()
+            .child(super::components::card_header(
+                tr("Fuente y propiedades", "Source & Properties"),
+                current
+                    .as_ref()
+                    .map(|s| {
+                        super::components::micro_tag(
+                            s.kind.type_label(),
+                            p.accent_hover,
+                            p.accent_soft,
                         )
-                        .child(div().text_xs().text_color(muted).child(crop_hint))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(tr(
+                    })
+                    .unwrap_or_else(|| div()),
+            ))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
+                    .children(device_row)
+                    .children(camera_extra_rows)
+                    .children(audio_src_rows)
+                    .children(slideshow_rows)
+                    .children(nested_scene_rows)
+                    .children(obs_plugin_rows)
+                    .children(obs_vfilter_row)
+                    .children(countdown_rows)
+                    .children(chat_rows)
+                    .children(alert_rows)
+                    .when_some(self.text.as_ref(), |el, text| {
+                        el.child(row(tr("Texto", "Text"), Input::new(text), app))
+                    })
+                    .children(text_style_rows)
+                    .when(!is_countdown, |el| {
+                        el.when_some(self.font_size.as_ref(), |el, size| {
+                            el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app))
+                        })
+                        .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))
+                    })
+                    .when_some(self.path.as_ref(), |el, path| {
+                        el.child(row(tr("Archivo / URL", "File / URL"), Input::new(path), app))
+                    })
+                    .children(browser_rows)
+                    .when_some(video, |el, (looping, muted)| {
+                        el.child(row(
+                            tr("Reproducción", "Playback"),
+                            h_flex()
+                                .gap_4()
+                                .child(
+                                    Switch::new("video-loop")
+                                        .small()
+                                        .label(tr("Repetir en bucle", "Loop"))
+                                        .checked(looping)
+                                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                            let on = *on;
+                                            this.update_video(cx, |looping, _| *looping = on);
+                                        })),
+                                )
+                                .child(
+                                    Switch::new("video-mute")
+                                        .small()
+                                        .label(tr("Silenciar audio", "Mute audio"))
+                                        .checked(muted)
+                                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                            let on = *on;
+                                            this.update_video(cx, |_, muted| *muted = on);
+                                        })),
+                                ),
+                            app,
+                        ))
+                    })
+                    .children(video_extra_rows),
+            );
+
+        let transform_card = super::components::bento_card()
+            .child(super::components::card_header(
+                tr("Geometría y opacidad", "Transform & Opacity"),
+                super::components::micro_tag(
+                    trf!("{:.0}%", "{:.0}%", opacity * 100.),
+                    p.text_secondary,
+                    p.surface_raised,
+                ),
+            ))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .child(row(
+                        tr("Posición", "Position"),
+                        h_flex()
+                            .gap_2()
+                            .child(Input::new(&self.rect[0]).prefix(div().text_xs().text_color(p.text_muted).child("X")))
+                            .child(Input::new(&self.rect[1]).prefix(div().text_xs().text_color(p.text_muted).child("Y"))),
+                        app,
+                    ))
+                    .child(row(
+                        tr("Tamaño", "Size"),
+                        h_flex()
+                            .gap_2()
+                            .child(Input::new(&self.rect[2]).prefix(div().text_xs().text_color(p.text_muted).child(tr("An", "W"))))
+                            .child(Input::new(&self.rect[3]).prefix(div().text_xs().text_color(p.text_muted).child(tr("Al", "H")))),
+                        app,
+                    ))
+                    .when_some(self.crop.as_ref(), |el, [left, top, right, bottom]| {
+                        el.child(row(
+                            tr("Recorte (px)", "Crop (px)"),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(Input::new(left).prefix(div().text_xs().text_color(p.text_muted).child(tr("Izq", "L"))))
+                                        .child(Input::new(top).prefix(div().text_xs().text_color(p.text_muted).child(tr("Arr", "T"))))
+                                        .child(Input::new(right).prefix(div().text_xs().text_color(p.text_muted).child(tr("Der", "R"))))
+                                        .child(Input::new(bottom).prefix(div().text_xs().text_color(p.text_muted).child(tr("Abj", "B")))),
+                                )
+                                .child(div().text_xs().text_color(p.text_secondary).child(crop_hint))
+                                .child(div().text_size(px(11.)).text_color(p.text_muted).child(tr(
                                     "En el preview: arrastra los tiradores laterales, o ⌥ + esquina.",
                                     "In the preview: drag the side handles, or ⌥ + corner.",
-                                )),
-                        ),
-                    app,
-                ))
-            })
-            .child(row(
-                tr("Opacidad", "Opacity"),
-                h_flex()
-                    .gap_3()
-                    .child(div().flex_1().child(Slider::new(&self.opacity)))
-                    .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", opacity * 100.))),
-                app,
+                                ))),
+                            app,
+                        ))
+                    })
+                    .child(row(
+                        tr("Opacidad", "Opacity"),
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(div().flex_1().child(Slider::new(&self.opacity)))
+                            .child(super::components::micro_tag(
+                                trf!("{:.0} %", "{:.0}%", opacity * 100.),
+                                p.text_primary,
+                                p.surface_raised,
+                            )),
+                        app,
+                    )),
+            );
+
+        let has_effects = !effect_rows.is_empty();
+        let arrange_bar = super::components::bento_card()
+            .child(super::components::card_header(
+                tr("Ajuste rápido", "Quick Arrange"),
+                div(),
             ))
-            .children(effect_rows)
-            .child(row(
-                tr("Ajuste", "Arrange"),
+            .child(
                 h_flex()
+                    .p_3()
                     .gap_2()
-                    .child(Button::new("fit").small().outline().label(tr("Ajustar al lienzo", "Fit to canvas")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
+                    .flex_wrap()
+                    .child(
+                        super::components::pill_action(
+                            "fit",
+                            None,
+                            tr("Ajustar al lienzo", "Fit to canvas"),
+                            super::components::PillTone::Secondary,
+                            28.,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.main.update(cx, |m, cx| m.fit_to_canvas(id, cx)).ok();
                             this.reload_rect(window, cx);
-                        },
-                    )))
-                    .child(Button::new("center").small().outline().label(tr("Centrar", "Center")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
+                        })),
+                    )
+                    .child(
+                        super::components::pill_action(
+                            "center",
+                            None,
+                            tr("Centrar", "Center"),
+                            super::components::PillTone::Secondary,
+                            28.,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.main.update(cx, |m, cx| m.center_source(id, cx)).ok();
                             this.reload_rect(window, cx);
-                        },
-                    )))
+                        })),
+                    )
                     .when(is_countdown, |el| {
+                        let tip: SharedString = tr(
+                            "Caja al tamaño de la letra (1:1), sin escalar",
+                            "Box at the font size (1:1), unscaled",
+                        )
+                        .into();
                         el.child(
-                            Button::new("actual-size")
-                                .small()
-                                .outline()
-                                .label(tr("Tamaño real", "Actual size"))
-                                .tooltip(tr("Caja al tamaño de la letra (1:1), sin escalar", "Box at the font size (1:1), unscaled"))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.main.update(cx, |m, cx| m.countdown_actual_size(id, cx)).ok();
-                                    this.reload_rect(window, cx);
-                                })),
+                            super::components::pill_action(
+                                "actual-size",
+                                None,
+                                tr("Tamaño real", "Actual size"),
+                                super::components::PillTone::Secondary,
+                                28.,
+                            )
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.main.update(cx, |m, cx| m.countdown_actual_size(id, cx)).ok();
+                                this.reload_rect(window, cx);
+                            })),
                         )
                     })
                     .when(self.crop.is_some(), |el| {
                         el.child(
-                            Button::new("reset-crop")
-                                .small()
-                                .outline()
-                                .label(tr("Quitar recorte", "Remove crop"))
-                                .disabled(!cropped)
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.reset_crop(window, cx))),
+                            super::components::pill_action(
+                                "reset-crop",
+                                None,
+                                tr("Quitar recorte", "Remove crop"),
+                                super::components::PillTone::Ghost,
+                                28.,
+                            )
+                            .when(!cropped, |b| b.opacity(0.4))
+                            .when(cropped, |b| {
+                                b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.reset_crop(window, cx)))
+                            }),
                         )
                     }),
-                app,
-            ))
+            );
+
+        v_flex()
+            .gap_3()
+            .child(general_card)
+            .child(transform_card)
+            .when(has_effects, |el| {
+                el.child(
+                    super::components::bento_card()
+                        .child(super::components::card_header(tr("Efectos", "Effects"), div()))
+                        .child(v_flex().p_3().gap_2p5().children(effect_rows)),
+                )
+            })
+            .child(arrange_bar)
     }
 }
 
@@ -1982,12 +3548,540 @@ pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Cont
     let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let max_h = (window.viewport_size().height - px(160.)).min(px(580.)).max(px(260.));
         dialog
             .title(title.clone())
-            .w(px(520.))
-            .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
+            .w(px(560.))
+            .child(div().max_h(max_h).pr(px(14.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotDialogMode {
+    New,
+    Duplicate,
+    Rename,
+}
+
+pub fn profile_name_dialog(m: &mut MainView, mode: SlotDialogMode, window: &mut Window, cx: &mut Context<MainView>) {
+    let current = m.active_profile_label();
+    let (title, ok_label, initial) = match mode {
+        SlotDialogMode::New => (tr("Nuevo perfil", "New Profile"), tr("Crear", "Create"), String::new()),
+        SlotDialogMode::Duplicate => (
+            tr("Duplicar perfil", "Duplicate Profile"),
+            tr("Duplicar", "Duplicate"),
+            format!("{current} (2)"),
+        ),
+        SlotDialogMode::Rename => (tr("Renombrar perfil", "Rename Profile"), tr("Renombrar", "Rename"), current),
+    };
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .placeholder(tr("Nombre del perfil", "Profile name"))
+    });
+    let main = cx.entity().downgrade();
+    input.update(cx, |state, cx| state.focus(window, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (input2, main) = (input.clone(), main.clone());
+        dialog
+            .title(title)
+            .w(px(420.))
+            .child(Input::new(&input))
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("profile-slot-ok").primary().label(ok_label))),
+            )
+            .on_ok(move |_, window, cx| {
+                let name = input2.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return false;
+                }
+                main.update(cx, |m, cx| match mode {
+                    SlotDialogMode::New => m.new_profile(name, window, cx),
+                    SlotDialogMode::Duplicate => m.duplicate_profile(name, window, cx),
+                    SlotDialogMode::Rename => m.rename_active_profile(name, window, cx),
+                })
+                .ok();
+                true
+            })
+    });
+}
+
+pub fn collection_name_dialog(m: &mut MainView, mode: SlotDialogMode, window: &mut Window, cx: &mut Context<MainView>) {
+    let current = m.active_collection_label();
+    let (title, ok_label, initial) = match mode {
+        SlotDialogMode::New => (
+            tr("Nueva colección de escenas", "New Scene Collection"),
+            tr("Crear", "Create"),
+            String::new(),
+        ),
+        SlotDialogMode::Duplicate => (
+            tr("Duplicar colección de escenas", "Duplicate Scene Collection"),
+            tr("Duplicar", "Duplicate"),
+            format!("{current} (2)"),
+        ),
+        SlotDialogMode::Rename => (
+            tr("Renombrar colección de escenas", "Rename Scene Collection"),
+            tr("Renombrar", "Rename"),
+            current,
+        ),
+    };
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .placeholder(tr("Nombre de la colección", "Collection name"))
+    });
+    let main = cx.entity().downgrade();
+    input.update(cx, |state, cx| state.focus(window, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (input2, main) = (input.clone(), main.clone());
+        dialog
+            .title(title)
+            .w(px(420.))
+            .child(Input::new(&input))
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("collection-slot-ok").primary().label(ok_label))),
+            )
+            .on_ok(move |_, window, cx| {
+                let name = input2.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return false;
+                }
+                main.update(cx, |m, cx| match mode {
+                    SlotDialogMode::New => m.new_collection(name, window, cx),
+                    SlotDialogMode::Duplicate => m.duplicate_collection(name, window, cx),
+                    SlotDialogMode::Rename => m.rename_active_collection(name, window, cx),
+                })
+                .ok();
+                true
+            })
+    });
+}
+
+pub fn confirm_remove_profile(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let name = m.active_profile_label();
+    let main = cx.entity().downgrade();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let main = main.clone();
+        dialog
+            .title(tr("Eliminar perfil", "Remove Profile"))
+            .w(px(440.))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(trf!(
+                        "¿Seguro que quieres quitar el perfil «{name}»? El archivo se moverá a la carpeta trash/ de forma reversible.",
+                        "Are you sure you want to remove profile “{name}”? The file will be moved reversibly to the trash/ folder."
+                    )),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("remove-profile-ok").danger().label(tr("Eliminar", "Remove")))),
+            )
+            .on_ok(move |_, window, cx| {
+                main.update(cx, |m, cx| m.remove_active_profile(window, cx)).ok();
+                true
+            })
+    });
+}
+
+pub fn confirm_remove_collection(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let name = m.active_collection_label();
+    let main = cx.entity().downgrade();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let main = main.clone();
+        dialog
+            .title(tr("Eliminar colección de escenas", "Remove Scene Collection"))
+            .w(px(440.))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(trf!(
+                        "¿Seguro que quieres quitar la colección «{name}»? El archivo se moverá a la carpeta trash/ de forma reversible.",
+                        "Are you sure you want to remove scene collection “{name}”? The file will be moved reversibly to the trash/ folder."
+                    )),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("remove-collection-ok").danger().label(tr("Eliminar", "Remove")))),
+            )
+            .on_ok(move |_, window, cx| {
+                main.update(cx, |m, cx| m.remove_active_collection(window, cx)).ok();
+                true
+            })
+    });
+}
+
+pub fn import_profile_dialog(_m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(tr("Importar perfil (.json)", "Import Profile (.json)").into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(mut list))) = paths.await else { return };
+        let Some(path) = list.pop() else { return };
+        let _ = this.update_in(cx, |m, window, cx| m.import_profile_from(path, window, cx));
+    })
+    .detach();
+}
+
+pub fn export_profile_dialog(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let suggested = format!("{}.profile.json", crate::profiles::slugify(&m.config.active_profile));
+    let recv = cx.prompt_for_new_path(&dir, Some(&suggested));
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(path))) = recv.await else { return };
+        let _ = this.update_in(cx, |m, window, cx| m.export_profile_to(path, window, cx));
+    })
+    .detach();
+}
+
+pub fn import_collection_dialog(_m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(tr("Importar colección de escenas (.json)", "Import Scene Collection (.json)").into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(mut list))) = paths.await else { return };
+        let Some(path) = list.pop() else { return };
+        let _ = this.update_in(cx, |m, window, cx| m.import_collection_from(path, window, cx));
+    })
+    .detach();
+}
+
+pub fn export_collection_dialog(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let suggested = format!("{}.collection.json", crate::profiles::slugify(&m.config.active_collection));
+    let recv = cx.prompt_for_new_path(&dir, Some(&suggested));
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(path))) = recv.await else { return };
+        let _ = this.update_in(cx, |m, window, cx| m.export_collection_to(path, window, cx));
+    })
+    .detach();
+}
+
+/// Vista cacheada para «Comprobar archivos faltantes»: sólo escanea el disco al
+/// abrirse y tras revincular, limpiar o buscar en carpeta (nunca a 30–60 fps).
+struct MissingFilesView {
+    main: WeakEntity<MainView>,
+    entries: Vec<crate::profiles::MissingFileEntry>,
+}
+
+impl MissingFilesView {
+    fn new(main: WeakEntity<MainView>, cx: &App) -> Self {
+        let entries = main
+            .upgrade()
+            .map(|e| crate::profiles::find_missing_files(&e.read(cx).config))
+            .unwrap_or_default();
+        Self { main, entries }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.entries = self
+            .main
+            .upgrade()
+            .map(|e| crate::profiles::find_missing_files(&e.read(cx).config))
+            .unwrap_or_default();
+        cx.notify();
+    }
+}
+
+impl Render for MissingFilesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = super::theme::current();
+        if self.entries.is_empty() {
+            return super::components::inset_tile()
+                .py_6()
+                .px_4()
+                .items_center()
+                .justify_center()
+                .child(div().text_sm().text_color(p.text_secondary).child(tr(
+                    "Todos los archivos de esta colección existen en disco.",
+                    "All files in this scene collection exist on disk.",
+                )))
+                .into_any_element();
+        }
+        let rows = self.entries.iter().enumerate().map(|(ix, entry)| {
+            let target_browse = entry.target.clone();
+            let target_clear = entry.target.clone();
+            let main_b = self.main.clone();
+            let main_c = self.main.clone();
+            let this_b = cx.entity().downgrade();
+            h_flex()
+                .id(("missing-file-row", ix))
+                .w_full()
+                .gap_2()
+                .p_2p5()
+                .rounded(p.radius_md)
+                .bg(p.surface_raised)
+                .when(p.borders_enabled, |el| el.border_1().border_color(p.border))
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(entry.source_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(format!("· {} · {}", entry.kind_label, entry.scene_name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.warn_caution)
+                                .truncate()
+                                .child(entry.path.clone()),
+                        ),
+                )
+                .child(
+                    Button::new(("missing-relink", ix))
+                        .xsmall()
+                        .outline()
+                        .label(tr("Revincular…", "Browse…"))
+                        .on_click(move |_, window, cx| {
+                            let main_b = main_b.clone();
+                            let this_b = this_b.clone();
+                            let target = target_browse.clone();
+                            let recv = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some(tr("Seleccionar archivo", "Select file").into()),
+                            });
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let Ok(Ok(Some(mut list))) = recv.await else { return };
+                                    let Some(path) = list.pop() else { return };
+                                    let path_str = path.to_string_lossy().into_owned();
+                                    let _ = cx.update(|_, cx| {
+                                        main_b.update(cx, |m, cx| m.relink_missing_file(target, path_str, cx)).ok();
+                                        this_b.update(cx, |v, cx| v.refresh(cx)).ok();
+                                    });
+                                })
+                                .detach();
+                        }),
+                )
+                .child(
+                    Button::new(("missing-clear", ix))
+                        .xsmall()
+                        .ghost()
+                        .label(tr("Limpiar", "Clear"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            main_c
+                                .update(cx, |m, cx| m.clear_missing_file(target_clear.clone(), cx))
+                                .ok();
+                            this.refresh(cx);
+                        })),
+                )
+        });
+        div()
+            .max_h(px(380.))
+            .pr(px(14.))
+            .overflow_y_scrollbar()
+            .child(v_flex().gap_2().children(rows))
+            .into_any_element()
+    }
+}
+
+/// Modal «Comprobar archivos faltantes» con Revincular, Buscar carpeta y Limpiar.
+pub fn missing_files(_m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let main = cx.entity().downgrade();
+    let view = cx.new(|cx| MissingFilesView::new(main.clone(), cx));
+    let body = cx.new(|_| super::measured::Measured::new(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let has_missing = !view.read(cx).entries.is_empty();
+        let main_search = main.clone();
+        let view_search = view.downgrade();
+        dialog
+            .title(tr("Comprobar archivos faltantes", "Check for Missing Files"))
+            .w(px(620.))
+            .child(super::measured::Measured::element(&body, cx))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("missing-search-dir")
+                            .outline()
+                            .disabled(!has_missing)
+                            .label(tr("Buscar en carpeta…", "Search Directory…"))
+                            .on_click(move |_, window, cx| {
+                                let main_s = main_search.clone();
+                                let view_s = view_search.clone();
+                                let recv = cx.prompt_for_paths(PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some(tr("Elegir carpeta para buscar archivos", "Choose folder to search").into()),
+                                });
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let Ok(Ok(Some(mut list))) = recv.await else { return };
+                                        let Some(dir) = list.pop() else { return };
+                                        let _ = cx.update(|window, cx| {
+                                            main_s
+                                                .update(cx, |m, cx| {
+                                                    m.search_missing_files_in_dir(dir, window, cx);
+                                                })
+                                                .ok();
+                                            view_s.update(cx, |v, cx| v.refresh(cx)).ok();
+                                        });
+                                    })
+                                    .detach();
+                            }),
+                    )
+                    .child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Cerrar", "Close")))),
+            )
+    });
+}
+
+/// Modal de aviso preflight al iniciar una transmisión (estilo Obsidian Studio Telemetry).
+pub fn stream_preflight_warning(
+    problems: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
+    let main = cx.entity().downgrade();
+    window.open_dialog(cx, move |dialog, _, _cx| {
+        let p = super::theme::current();
+        let main_go = main.clone();
+        let banner = h_flex()
+            .w_full()
+            .gap_2p5()
+            .p_3()
+            .items_center()
+            .rounded(p.radius_md)
+            .bg(p.warn_caution_soft)
+            .border_1()
+            .border_color(p.warn_caution_border)
+            .child(
+                h_flex()
+                    .size(px(28.))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(p.warn_caution_badge_bg)
+                    .text_color(p.warn_caution)
+                    .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::TriangleAlert).small()),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(tr("Avisos antes de emitir", "Pre-stream Warnings")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(tr(
+                                "Puedes corregir estos puntos o iniciar la transmisión igualmente.",
+                                "You can fix these items first or start streaming anyway.",
+                            )),
+                    ),
+            );
+
+        let rows = problems.iter().map(|issue| {
+            h_flex()
+                .w_full()
+                .gap_2p5()
+                .px_3()
+                .py_2()
+                .items_center()
+                .rounded(p.radius_md)
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border)
+                .child(div().size(px(6.)).rounded_full().bg(p.warn_caution).flex_none())
+                .child(div().flex_1().min_w_0().text_sm().text_color(p.text_primary).child(issue.clone()))
+        });
+
+        let checks_card = super::components::bento_card()
+            .child(super::components::card_header(
+                tr("Comprobaciones pendientes", "Preflight Checks"),
+                super::components::micro_tag(
+                    problems.len().to_string(),
+                    p.warn_caution,
+                    p.warn_caution_soft,
+                ),
+            ))
+            .child(
+                v_flex()
+                    .max_h(px(260.))
+                    .p_2p5()
+                    .gap_1p5()
+                    .pr(px(14.))
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            );
+
+        dialog
+            .title(tr("Revisa esto antes de emitir", "Check this before streaming"))
+            .w(px(500.))
+            .child(v_flex().gap_3().child(banner).child(checks_card))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        super::components::pill_action(
+                            "preflight-cancel",
+                            None,
+                            tr("Cancelar", "Cancel"),
+                            super::components::PillTone::Secondary,
+                            32.,
+                        )
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }),
+                    )
+                    .child(
+                        super::components::pill_action(
+                            "preflight-stream-anyway",
+                            Some(AppIcon::Radio.icon()),
+                            tr("Emitir igualmente", "Stream anyway"),
+                            super::components::PillTone::Primary,
+                            32.,
+                        )
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            main_go.update(cx, |m, cx| m.start_stream(window, cx)).ok();
+                        }),
+                    ),
+            )
     });
 }
 

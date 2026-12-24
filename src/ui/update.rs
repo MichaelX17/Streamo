@@ -15,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -357,7 +357,7 @@ pub fn open_whats_new(changes: Rc<[Changes]>, from: Version, window: &mut Window
     };
     let page = newest.page.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
+        let p = super::theme::current();
         let page = page.clone();
         let last = changes.len() - 1;
         dialog.w(px(520.)).child(
@@ -367,8 +367,8 @@ pub fn open_whats_new(changes: Rc<[Changes]>, from: Version, window: &mut Window
                     v_flex()
                         .gap_1()
                         .pr_8()
-                        .child(div().text_xl().font_semibold().child(title.clone()))
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(lead.clone())),
+                        .child(div().text_xl().font_semibold().text_color(p.text_primary).child(title.clone()))
+                        .child(div().text_sm().text_color(p.text_secondary).child(lead.clone())),
                 )
                 .child(
                     v_flex()
@@ -405,26 +405,25 @@ pub fn open_whats_new(changes: Rc<[Changes]>, from: Version, window: &mut Window
 
 /// Un tramo de la línea de tiempo: el punto de la versión (encendido en la
 /// instalada), su número y fecha, y sus cambios con el icono de su tipo.
-fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    let accent = palette::accent();
-    // La instalada, encendida y con un halo; las anteriores, huecas.
+fn version_changes(change: &Changes, installed: bool, last: bool, _cx: &App) -> Div {
+    let p = super::theme::current();
+    // La instalada, encendida y con un halo opaco; las anteriores, huecas.
     let dot = if installed {
         div()
             .size(px(15.))
             .rounded_full()
-            .bg(accent.opacity(0.25))
+            .bg(p.accent_soft_hover)
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(9.)).rounded_full().bg(accent))
+            .child(div().size(px(9.)).rounded_full().bg(p.accent))
     } else {
         div()
             .size(px(15.))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(9.)).rounded_full().border_2().border_color(theme.muted_foreground.opacity(0.6)))
+            .child(div().size(px(9.)).rounded_full().border_2().border_color(p.border_hover))
     };
     let items = change.sections.iter().flat_map(|(title, items)| items.iter().map(move |item| (kind(title), item)));
     h_flex()
@@ -437,7 +436,7 @@ fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> D
                 .items_center()
                 .pt(px(3.))
                 .child(dot)
-                .when(!last, |el| el.child(div().flex_1().w(px(1.)).mt_1p5().bg(theme.border))),
+                .when(!last, |el| el.child(div().flex_1().w(px(1.)).mt_1p5().bg(p.divider))),
         )
         .child(
             v_flex()
@@ -448,32 +447,28 @@ fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> D
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().text_base().font_semibold().child(change.version.to_string()))
+                        .items_center()
+                        .child(div().text_base().font_semibold().text_color(p.text_primary).child(change.version.to_string()))
                         .when(installed, |el| {
-                            el.child(
-                                div()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .bg(accent.opacity(0.16))
-                                    .text_color(accent)
-                                    .text_xs()
-                                    .font_medium()
-                                    .child(tr("Instalada", "Installed")),
-                            )
+                            el.child(super::components::micro_tag(
+                                tr("Instalada", "Installed"),
+                                p.accent_ink,
+                                p.accent_soft,
+                            ))
                         })
                         .when_some(change.date.as_deref().and_then(format_date), |el, date| {
-                            el.child(div().text_xs().text_color(theme.muted_foreground).child(date))
+                            el.child(div().text_xs().text_color(p.text_muted).child(date))
                         }),
                 )
                 .when(change.sections.is_empty(), |el| {
                     el.child(
                         div()
                             .text_sm()
-                            .text_color(theme.muted_foreground)
+                            .text_color(p.text_secondary)
                             .child(tr("Mejoras internas, sin cambios a la vista.", "Internal improvements, nothing visible.")),
                     )
                 })
-                .children(items.map(|((icon, color, label), item)| {
+                .children(items.map(|((icon, color, bg, label), item)| {
                     h_flex()
                         .items_start()
                         .gap_2p5()
@@ -482,8 +477,8 @@ fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> D
                                 .id(SharedString::from(format!("kind-{}-{item}", change.version)))
                                 .flex_none()
                                 .size(px(20.))
-                                .rounded(px(5.))
-                                .bg(color.opacity(0.14))
+                                .rounded(p.radius_sm)
+                                .bg(bg)
                                 .text_color(color)
                                 .flex()
                                 .items_center()
@@ -491,17 +486,18 @@ fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> D
                                 .child(icon.xsmall())
                                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx)),
                         )
-                        .child(div().flex_1().min_w_0().pt(px(1.)).text_sm().child(capitalize(item)))
+                        .child(div().flex_1().min_w_0().pt(px(1.)).text_sm().text_color(p.text_primary).child(capitalize(item)))
                 })),
         )
 }
 
-/// Icono, color y nombre del tipo de cambio según el apartado de las notas.
-fn kind(section: &str) -> (Icon, Hsla, &'static str) {
+/// Icono, color, fondo opaco y nombre del tipo de cambio según el apartado de las notas.
+fn kind(section: &str) -> (Icon, Hsla, Hsla, &'static str) {
+    let p = super::theme::current();
     match section.to_ascii_lowercase().as_str() {
-        "fixes" => (super::AppIcon::Wrench.icon(), palette::ok(), tr("Corrección", "Fix")),
-        "performance" => (lucide("cpu"), palette::warn(), tr("Rendimiento", "Performance")),
-        _ => (super::AppIcon::Sparkles.icon(), palette::accent(), tr("Novedad", "New")),
+        "fixes" => (super::AppIcon::Wrench.icon(), p.ok_success, p.ok_success_soft, tr("Corrección", "Fix")),
+        "performance" => (lucide("cpu"), p.warn_caution, p.warn_caution_soft, tr("Rendimiento", "Performance")),
+        _ => (super::AppIcon::Sparkles.icon(), p.accent_ink, p.accent_soft, tr("Novedad", "New")),
     }
 }
 
@@ -604,8 +600,19 @@ pub fn button(updater: &Entity<Updater>, live: bool, cx: &App) -> Option<AnyElem
         Phase::Downloading(fraction) => Some(fraction.clamp(0., 1.)),
         _ => None,
     };
+    let p = super::theme::current();
     let failed = matches!(u.phase, Phase::Failed(_));
-    let color = if failed { palette::warn() } else { accent };
+    let (fg, bg, bg_hover, border, fill_bg) = if failed {
+        (
+            p.warn_caution,
+            p.warn_caution_soft,
+            super::theme::blend_over(p.bg_sidebar, p.warn_caution, 0.26),
+            p.warn_caution_border,
+            p.warn_caution_badge_bg,
+        )
+    } else {
+        (p.accent_ink, p.accent_soft, p.accent_soft_hover, p.accent_border, p.accent_border)
+    };
     let mut tip = vec![trf!("Streamo {version}", "Streamo {version}")];
     tip.extend(highlights(&release.notes));
     if !hint.is_empty() {
@@ -622,18 +629,18 @@ pub fn button(updater: &Entity<Updater>, live: bool, cx: &App) -> Option<AnyElem
         .h(px(22.))
         .px_2p5()
         .gap_1p5()
-        .rounded(px(11.))
+        .rounded_full()
         .border_1()
-        .border_color(color.opacity(0.45))
-        .bg(color.opacity(0.16))
-        .text_color(color)
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
         .text_xs()
         .font_semibold()
-        .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(color.opacity(0.26))))
+        .when(enabled, |el| el.cursor_pointer().hover(move |s| s.bg(bg_hover)))
         .when(!enabled && progress.is_none(), |el| el.opacity(0.6))
         // La descarga rellena el botón de izquierda a derecha.
         .when_some(progress, |el, fraction| {
-            el.child(div().absolute().top_0().left_0().h_full().w(relative(fraction)).bg(color.opacity(0.3)))
+            el.child(div().absolute().top_0().left_0().h_full().w(relative(fraction)).bg(fill_bg))
         })
         .child(lucide(if failed { "refresh-cw" } else { "arrow-down" }).xsmall())
         .child(div().relative().child(label))

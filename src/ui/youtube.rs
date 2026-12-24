@@ -11,7 +11,7 @@ use crate::youtube::chat::{self as yt_chat, Event, Status};
 use crate::youtube::{self, api};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -593,11 +593,11 @@ fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
 
 pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -> AnyElement {
     let t = yt.read(cx);
-    let theme = cx.theme();
-    let muted = theme.muted_foreground;
+    let p = super::theme::current();
+    let muted = p.text_secondary;
     let act = |f: fn(&mut YouTube, &mut Context<YouTube>)| {
         let yt = yt.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, f)
     };
     if t.credentials(cx).is_none() {
         return h_flex()
@@ -712,9 +712,10 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 .gap_2()
                 .px_3()
                 .py_2p5()
-                .rounded(theme.radius)
-                .bg(palette::accent().opacity(0.1))
-                .child(div().text_sm().child(tr(
+                .rounded(p.radius_md)
+                .bg(p.accent_soft)
+                .when(p.borders_enabled, |el| el.border_1().border_color(p.accent_border))
+                .child(div().text_sm().text_color(p.text_primary).child(tr(
                     "Autoriza Streamo con tu cuenta de Google en el navegador.",
                     "Authorize Streamo with your Google account in the browser.",
                 )))

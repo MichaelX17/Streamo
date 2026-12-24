@@ -6,6 +6,7 @@
 use crate::config::{Scene, Source, new_id};
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Clip {
     Scene(Scene),
     Source(Source),

@@ -3,14 +3,13 @@
 //! a la CPU, y qué hacer para arreglarlo.
 
 use super::main_view::MainView;
-use super::{palette, settings};
+use super::{components, settings, theme};
 use crate::config::EncoderKind;
 use crate::engine::Stats;
 use crate::engine::gpu::{self, EncoderStatus, Finding, Fix, Level, Renderer, Thermal};
 use crate::i18n::tr;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -22,10 +21,29 @@ const BATTERY_SETTINGS: Option<&str> = Some("ms-settings:powersleep");
 const BATTERY_SETTINGS: Option<&str> = None;
 
 fn color(level: Level, _cx: &App) -> Hsla {
+    let p = theme::current();
     match level {
-        Level::Ok => palette::ok(),
-        Level::Warn => palette::warn(),
-        Level::Bad => palette::live(),
+        Level::Ok => p.ok_success,
+        Level::Warn => p.warn_caution,
+        Level::Bad => p.live_danger,
+    }
+}
+
+fn soft_bg(level: Level) -> Hsla {
+    let p = theme::current();
+    match level {
+        Level::Ok => p.ok_success_soft,
+        Level::Warn => p.warn_caution_soft,
+        Level::Bad => p.live_danger_soft,
+    }
+}
+
+fn border_color(level: Level) -> Hsla {
+    let p = theme::current();
+    match level {
+        Level::Ok => p.ok_success_border,
+        Level::Warn => p.warn_caution_border,
+        Level::Bad => p.live_danger_border,
     }
 }
 
@@ -57,15 +75,19 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
         .to_string(),
     };
     let main = main.clone();
+    let p = theme::current();
     h_flex()
         .id("gpu-status")
         .debug_selector(|| "gpu-status".into())
+        .h(px(20.))
         .gap_1p5()
-        .px_1()
-        .rounded(cx.theme().radius)
+        .px_2()
+        .items_center()
+        .rounded_full()
         .cursor_pointer()
-        .hover(|el| el.bg(palette::row_hover()))
-        .text_color(if level == Level::Ok { cx.theme().muted_foreground } else { color(level, cx) })
+        .when(level != Level::Ok, |el| el.bg(soft_bg(level)))
+        .hover(move |el| el.bg(p.surface_hover))
+        .text_color(if level == Level::Ok { p.text_secondary } else { color(level, cx) })
         .child(dot(level, cx))
         .child(super::steady(text, "GPU 000 %"))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
@@ -108,7 +130,7 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
     let configured = m.config.output.encoder;
     let found = findings(s, configured);
     let level = gpu::level(&found);
-    let theme = cx.theme();
+    let p = theme::current();
     let summary = match level {
         Level::Ok => tr("Todo se procesa en la GPU", "Everything runs on the GPU").to_string(),
         _ if found.len() == 1 => tr("Hay 1 aviso", "1 warning").to_string(),
@@ -116,13 +138,7 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
     };
     v_flex()
         .gap_4()
-        .child(
-            h_flex()
-                .gap_2()
-                .text_sm()
-                .child(dot(level, cx).size(px(9.)))
-                .child(div().text_color(color(level, cx)).child(summary)),
-        )
+        .child(h_flex().child(components::telemetry_pill(summary, color(level, cx), soft_bg(level))))
         .child(stages(s, configured, cx))
         .when(!found.is_empty(), |el| {
             el.child(v_flex().gap_2().children(
@@ -132,7 +148,7 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(p.text_muted)
                 .child(if cfg!(target_os = "macos") {
                     tr(
                         "Captura, composición, preview y codificación comparten buffers de GPU (IOSurface): el vídeo no pasa por la CPU mientras todo esté en verde.",
@@ -149,16 +165,17 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
 
 /// Filas «etapa · valor · estado».
 fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
-    let theme = cx.theme();
+    let p = theme::current();
     let row = |label: &'static str, value: String, level: Option<Level>| {
         h_flex()
             .gap_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(div().w(px(130.)).flex_none().text_color(theme.muted_foreground).child(label))
-            .child(div().flex_1().min_w_0().truncate().child(value))
+            .px_3p5()
+            .py_2()
+            .items_center()
+            .child(div().w(px(130.)).flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text_secondary).child(label))
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text_primary).child(value))
             .when_some(level, |el, level| el.child(dot(level, cx)))
+            .into_any_element()
     };
     let (composition, composition_level) = match &s.gpu.renderer {
         Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
@@ -175,7 +192,7 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             )
         }
     };
-    let encoder_rows: Vec<Div> = if s.encoders.is_empty() {
+    let encoder_rows: Vec<AnyElement> = if s.encoders.is_empty() {
         let level = if configured == EncoderKind::H264Software { Level::Warn } else { Level::Ok };
         let value = trf!("{} · al emitir o grabar", "{} · when streaming or recording", encoder_name(configured, None));
         vec![row(tr("Codificación", "Encoding"), value, Some(level))]
@@ -197,7 +214,14 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .collect()
     };
     let usage = match (s.gpu.utilization, s.gpu.utilization_avg) {
-        (Some(u), Some(avg)) => (trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide"), Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok })),
+        (Some(u), Some(avg)) => {
+            let label = if s.gpu.utilization_scope == gpu::GpuUsageScope::PerProcess {
+                trf!("{u:.0} % (este proceso)", "{u:.0}% (this process)")
+            } else {
+                trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide")
+            };
+            (label, Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok }))
+        }
         _ => (tr("No disponible", "Not available").to_string(), None),
     };
     let thermal = match s.gpu.thermal {
@@ -212,22 +236,23 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             (trf!("Crítica: {os} reduce mucho el rendimiento", "Critical: {os} greatly reduces performance"), Level::Bad)
         }
     };
-    v_flex()
-        .text_sm()
-        .child(row(tr("Composición", "Compositing"), composition, Some(composition_level)))
-        .child(row(
+    let mut rows = vec![
+        row(tr("Composición", "Compositing"), composition, Some(composition_level)),
+        row(
             "Preview",
             tr("Reescalado en la GPU desde la composición", "Scaled on the GPU from the composite").into(),
             Some(composition_level),
-        ))
-        .children(encoder_rows)
-        .child(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1))
-        .child(row(tr("Temperatura", "Temperature"), thermal.0, Some(thermal.1)))
-        .child(row(
-            tr("Bajo consumo", "Low Power Mode"),
-            if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
-            Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
-        ))
+        ),
+    ];
+    rows.extend(encoder_rows);
+    rows.push(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1));
+    rows.push(row(tr("Temperatura", "Temperature"), thermal.0, Some(thermal.1)));
+    rows.push(row(
+        tr("Bajo consumo", "Low Power Mode"),
+        if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
+        Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
+    ));
+    components::settings_card(rows)
 }
 
 fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {
@@ -261,7 +286,7 @@ fn encoder_level(e: &EncoderStatus) -> Level {
 }
 
 fn finding_card(ix: usize, f: Finding, main: &Entity<MainView>, cx: &App) -> Div {
-    let theme = cx.theme();
+    let p = theme::current();
     let accent = color(f.level, cx);
     let action = f.action.map(|fix| {
         let main = main.clone();
@@ -270,30 +295,32 @@ fn finding_card(ix: usize, f: Finding, main: &Entity<MainView>, cx: &App) -> Div
             Fix::OpenBatterySettings => (tr("Abrir ajustes de batería", "Open battery settings"), IconName::ExternalLink),
             Fix::OpenVideoSettings => (tr("Ajustes de vídeo", "Video settings"), IconName::Settings),
         };
-        Button::new(("gpu-fix", ix)).small().outline().icon(icon).label(label).on_click(move |_, window, cx| {
-            apply(fix, &main, window, cx)
-        })
+        components::pill_action(("gpu-fix", ix), Some(Icon::new(icon)), label, components::PillTone::Secondary, 28.)
+            .on_click(move |_, window, cx| {
+                apply(fix, &main, window, cx);
+            })
     });
     v_flex()
-        .gap_1()
+        .gap_1p5()
         .p_3()
-        .rounded(theme.radius)
+        .rounded(p.radius_md)
         .border_1()
-        .border_color(accent.opacity(0.35))
-        .bg(accent.opacity(0.06))
+        .border_color(border_color(f.level))
+        .bg(soft_bg(f.level))
         .child(
             h_flex()
                 .gap_2()
                 .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(accent)
                 .child(Icon::new(if f.level == Level::Bad { IconName::CircleX } else { IconName::TriangleAlert }).small())
                 .child(f.title),
         )
-        .child(div().text_xs().child(f.why))
+        .child(div().text_xs().text_color(p.text_primary).child(f.why))
         .child(
             div()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(p.text_secondary)
                 .child(trf!("Qué hacer: {}", "What to do: {}", f.fix)),
         )
         .when_some(action, |el, button| el.child(h_flex().pt_1().child(button)))

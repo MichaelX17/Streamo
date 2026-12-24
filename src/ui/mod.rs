@@ -1,18 +1,26 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
 mod about;
+mod audio_filters;
+pub(crate) mod breakpoints;
 mod clipboard;
+pub(crate) mod command_palette;
+pub(crate) mod components;
 mod dialogs;
 mod gpu;
 mod history;
 mod main_view;
 mod measured;
 mod meters;
+mod obs_properties;
+mod plugins;
 mod settings;
+pub(crate) mod theme;
 mod chat;
 mod live_panel;
 mod twitch;
 mod update;
+mod video_filters;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
@@ -21,7 +29,7 @@ mod ui_tests;
 
 use crate::config::{Config, Platform};
 use crate::i18n::tr;
-use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::*;
 use std::borrow::Cow;
 
@@ -30,7 +38,8 @@ actions!(
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut, CheckForUpdates
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, CheckForUpdates, OpenCommandPalette,
+        FitToScreen, StretchToScreen, CenterToScreen, ResetTransform
     ]
 );
 
@@ -181,12 +190,16 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
     img(path).flex_none().size(px(size)).into_any_element()
 }
 
+const APP_LOGO: &[(&str, &[u8])] = &[
+    ("streamo/logo.png", include_bytes!("../../resources/logo.png")),
+];
+
 /// Recursos de gpui-kit más los iconos propios incrustados en el binario.
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).chain(APP_LOGO).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -199,74 +212,55 @@ impl AssetSource for AppAssets {
 
 /// Colores propios que no forman parte del tema de componentes.
 pub mod palette {
-    use gpui_kit::{Hsla, rgb};
+    use super::theme;
+    use gpui_kit::Hsla;
 
     pub fn live() -> Hsla {
-        rgb(0xFF3B4E).into()
+        theme::current().live_danger
     }
     pub fn ok() -> Hsla {
-        rgb(0x34D399).into()
+        theme::current().ok_success
     }
     pub fn warn() -> Hsla {
-        rgb(0xFBBF24).into()
+        theme::current().warn_caution
     }
     pub fn panel() -> Hsla {
-        rgb(0x15171C).into()
+        theme::current().surface
     }
     #[allow(dead_code)]
     pub fn panel_header() -> Hsla {
-        rgb(0x1A1D23).into()
+        theme::current().surface_raised
     }
     pub fn row_hover() -> Hsla {
-        rgb(0x1F232B).into()
+        theme::current().surface_hover
     }
     pub fn row_selected() -> Hsla {
-        rgb(0x2A2550).into()
+        theme::current().accent_soft
     }
     pub fn stage() -> Hsla {
-        rgb(0x08090B).into()
+        theme::current().bg_void
     }
     pub fn accent() -> Hsla {
-        rgb(0x7C6CFF).into()
+        theme::current().accent
     }
 }
 
-fn apply_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
-    Theme::update(cx, |t| {
-        t.background = rgb(0x0E0F13).into();
-        t.foreground = rgb(0xE6E8EE).into();
-        t.border = rgb(0x24272F).into();
-        t.input = rgb(0x2C303A).into();
-        t.muted = rgb(0x1C1F26).into();
-        t.muted_foreground = rgb(0x8B93A7).into();
-        t.primary = palette::accent();
-        t.primary_hover = rgb(0x8F81FF).into();
-        t.primary_active = rgb(0x6A5AF0).into();
-        t.primary_foreground = rgb(0xFFFFFF).into();
-        t.ring = palette::accent();
-        t.button_primary = palette::accent();
-        t.button_primary_hover = rgb(0x8F81FF).into();
-        t.button_primary_active = rgb(0x6A5AF0).into();
-        t.button_primary_foreground = rgb(0xFFFFFF).into();
-        t.button_danger = palette::live();
-        t.button_danger_hover = rgb(0xFF5A6A).into();
-        t.button_danger_active = rgb(0xE5303F).into();
-        t.button_danger_foreground = rgb(0xFFFFFF).into();
-        t.secondary = rgb(0x1F232B).into();
-        t.secondary_hover = rgb(0x272C36).into();
-        t.secondary_active = rgb(0x2E3440).into();
-        t.popover = rgb(0x181B21).into();
-        t.title_bar = rgb(0x111318).into();
-        t.title_bar_border = rgb(0x24272F).into();
-        t.danger = palette::live();
-        t.danger_hover = rgb(0xFF5A6A).into();
-        t.danger_active = rgb(0xE5303F).into();
-        t.slider_bar = palette::accent();
-        t.radius = px(6.);
-        t.radius_lg = px(10.);
-        t.font_size = px(13.);
-    });
+/// OS-aware primary shortcut label (`⌘K` on macOS, `Ctrl+K` on Linux/Windows).
+pub fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// OS-aware shifted primary shortcut label (`⇧⌘R` on macOS, `Ctrl+Shift+R` on Linux/Windows).
+pub fn shift_shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⇧⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
 }
 
 fn bind_keys(cx: &mut App) {
@@ -301,6 +295,41 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-y", Redo, Some("Streamo")),
         KeyBinding::new("cmd-c", CopyItem, Some("Streamo")),
         KeyBinding::new("cmd-v", PasteItem, Some("Streamo")),
+        // Transformaciones rápidas de la fuente seleccionada (Ctrl en Linux/Windows, ⌘ en macOS).
+        KeyBinding::new("ctrl-f", FitToScreen, Some("Streamo")),
+        KeyBinding::new("cmd-f", FitToScreen, Some("Streamo")),
+        KeyBinding::new("ctrl-s", StretchToScreen, Some("Streamo")),
+        KeyBinding::new("cmd-s", StretchToScreen, Some("Streamo")),
+        KeyBinding::new("ctrl-d", CenterToScreen, Some("Streamo")),
+        KeyBinding::new("cmd-d", CenterToScreen, Some("Streamo")),
+        KeyBinding::new("ctrl-r", ResetTransform, Some("Streamo")),
+        KeyBinding::new("cmd-r", ResetTransform, Some("Streamo")),
+        KeyBinding::new("cmd-k", OpenCommandPalette, Some("Streamo")),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, Some("Streamo")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-s", ToggleStream, None),
+        KeyBinding::new("ctrl-shift-r", ToggleRecord, None),
+        KeyBinding::new("ctrl-1", Scene1, None),
+        KeyBinding::new("ctrl-2", Scene2, None),
+        KeyBinding::new("ctrl-3", Scene3, None),
+        KeyBinding::new("ctrl-4", Scene4, None),
+        KeyBinding::new("ctrl-5", Scene5, None),
+        KeyBinding::new("ctrl-6", Scene6, None),
+        KeyBinding::new("ctrl-7", Scene7, None),
+        KeyBinding::new("ctrl-8", Scene8, None),
+        KeyBinding::new("ctrl-9", Scene9, None),
+        KeyBinding::new("ctrl-+", ChatZoomIn, None),
+        KeyBinding::new("ctrl-=", ChatZoomIn, None),
+        KeyBinding::new("ctrl--", ChatZoomOut, None),
+        KeyBinding::new("ctrl-z", Undo, Some("Streamo")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("Streamo")),
+        KeyBinding::new("ctrl-y", Redo, Some("Streamo")),
+        KeyBinding::new("ctrl-c", CopyItem, Some("Streamo")),
+        KeyBinding::new("ctrl-v", PasteItem, Some("Streamo")),
     ]);
 }
 
@@ -335,13 +364,13 @@ pub fn run() {
     gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::LastWindowClosed).run(
         |cx: &mut App| {
             gpui_kit::init(cx);
-            apply_theme(cx);
             bind_keys(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);
             let config = Config::load();
             crate::i18n::apply(config.ui.language);
+            theme::apply_appearance(cx, &config.ui.appearance);
             set_menus(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(

@@ -141,6 +141,7 @@ enum CachedFile {
     Avatar(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Line {
     Message(Message),
     Notice(String),
@@ -661,8 +662,13 @@ fn rgb_of(color: Hsla) -> u32 {
 }
 
 /// Color del nombre: el elegido en Twitch o el del rango en YouTube; si no, uno
-/// estable por autor. Se aclara para que se lea sobre el fondo oscuro.
+/// estable por autor. Ajusta la luminosidad según el modo oscuro o claro para
+/// mantener contraste legible.
 pub fn name_color(message: &Message) -> Hsla {
+    name_color_for_mode(message, super::theme::current().is_dark)
+}
+
+fn name_color_for_mode(message: &Message, is_dark: bool) -> Hsla {
     const DEFAULTS: [u32; 8] = [0xFF4A80, 0x8A5CFF, 0x1E90FF, 0x2EC4B6, 0x9ACD32, 0xFF7F50, 0xDAA520, 0xFF69B4];
     let role = || {
         message.badges.iter().find_map(|b| match b {
@@ -677,7 +683,11 @@ pub fn name_color(message: &Message) -> Hsla {
         DEFAULTS[hash as usize % DEFAULTS.len()]
     });
     let mut color: Hsla = rgb(rgb_value).into();
-    color.l = color.l.max(0.62);
+    if is_dark {
+        color.l = color.l.max(0.62);
+    } else {
+        color.l = color.l.min(0.42);
+    }
     color
 }
 
@@ -1114,10 +1124,12 @@ mod tests {
 
     #[test]
     fn name_colors() {
-        // El color propio manda; si no, el del rango; y siempre legible sobre oscuro.
-        assert!(name_color(&message(vec![], Some(0x000080))).l >= 0.62);
-        let owner = name_color(&message(vec![Badge::Owner], None));
-        let member = name_color(&message(vec![Badge::Member], None));
+        // El color propio manda; si no, el del rango; siempre legible sobre oscuro y claro.
+        assert!(name_color_for_mode(&message(vec![], Some(0x000080)), true).l >= 0.62);
+        assert!(name_color_for_mode(&message(vec![], Some(0xFFFFAA)), false).l <= 0.42);
+        assert!(name_color_for_mode(&message(vec![Badge::Owner], None), false).l <= 0.42);
+        let owner = name_color_for_mode(&message(vec![Badge::Owner], None), true);
+        let member = name_color_for_mode(&message(vec![Badge::Member], None), true);
         assert_ne!(rgb_of(owner), rgb_of(member));
         assert_eq!(rgb_of(name_color(&message(vec![], None))), rgb_of(name_color(&message(vec![], None))));
     }

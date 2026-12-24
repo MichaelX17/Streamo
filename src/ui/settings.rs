@@ -2,12 +2,11 @@
 
 use super::main_view::{MainView, on};
 use super::twitch::lucide;
-use super::{AppIcon, palette};
+use super::{AppIcon, components::{self, PillTone}, palette, theme};
 use crate::i18n::tr;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
-    RateControl,
-    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
+    RateControl, RecordCodec, RecordQuality, ThemeModeConfig, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,6 +14,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
@@ -41,6 +41,8 @@ pub struct SettingsView {
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
+    /// Permiso de captura global de ratón cacheado fuera de `render()` y refrescado al activar la ventana.
+    mouse_permission: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -76,21 +78,24 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
     let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
     window.open_dialog(cx, move |dialog, window, _| {
+        let p = theme::current();
         // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
         let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
         dialog.w(px(DIALOG_WIDTH)).p_0().child(
             h_flex()
                 .h(height)
+                .rounded(p.radius_lg)
+                .overflow_hidden()
                 .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
                 .child(AnyView::from(view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
         )
     });
 }
 
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 7;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
-const NAV_WIDTH: f32 = 208.;
+const NAV_WIDTH: f32 = 212.;
 
 /// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral
 /// (`open_tab` recibe su índice).
@@ -102,6 +107,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
         tr("General", "General"),
+        tr("Apariencia", "Appearance"),
     ]
 }
 
@@ -111,9 +117,16 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
-        3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
+        3 => {
+            if cfg!(target_os = "macos") {
+                tr("Micrófono y sonido del Mac.", "Microphone and Mac sound.")
+            } else {
+                tr("Micrófono y audio del sistema.", "Microphone and system audio.")
+            }
+        }
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
-        _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
+        5 => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
+        _ => tr("Presets de estudio, modo oscuro/claro, color de acento y geometría.", "Studio presets, dark/light mode, accent color and geometry."),
     }
 }
 
@@ -124,7 +137,8 @@ fn section_icon(ix: usize) -> Icon {
         2 => AppIcon::Monitor.icon(),
         3 => AppIcon::Volume.icon(),
         4 => AppIcon::Record.icon(),
-        _ => lucide("settings"),
+        5 => lucide("settings"),
+        _ => Icon::new(IconName::Palette),
     }
 }
 
@@ -139,59 +153,47 @@ impl Render for SettingsNav {
         let view = self.view.read(cx);
         let selected = view.tab;
         let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
-        let theme = cx.theme();
-        // El diálogo tiene las esquinas redondeadas y un borde de 1 px: el fondo las sigue.
-        let radius = theme.radius_lg - px(1.);
+        let p = theme::current();
+        let radius = p.radius_lg - px(1.);
         v_flex()
             .size_full()
             .px_3()
             .pt_5()
             .pb_4()
-            .gap_0p5()
-            .bg(theme.title_bar)
+            .gap_1()
+            .bg(p.bg_sidebar)
             .border_r_1()
-            .border_color(theme.border)
+            .border_color(p.border)
             .rounded_tl(radius)
             .rounded_bl(radius)
-            .child(div().px_2().pb_4().text_lg().font_semibold().child(tr("Ajustes", "Settings")))
+            .child(
+                h_flex()
+                    .px_2()
+                    .pb_3p5()
+                    .gap_2()
+                    .items_center()
+                    .child(img("streamo/logo.png").flex_none().size(px(18.)).rounded(px(4.)))
+                    .child(div().text_lg().font_bold().text_color(p.text_primary).child(tr("Ajustes", "Settings"))),
+            )
             .children((0..SECTIONS).map(|ix| {
                 let on = ix == selected;
                 let view = self.view.clone();
-                h_flex()
-                    .id(("settings-section", ix))
+                let badge = (ix == 0 && active > 0).then(|| {
+                    components::micro_tag(active.to_string(), p.ok_success, p.ok_success_soft).into_any_element()
+                });
+                components::nav_row(("settings-section", ix), section_icon(ix), tabs()[ix], on, badge)
                     .debug_selector(move || format!("settings-section-{ix}"))
-                    .h(px(34.))
-                    .px_2p5()
-                    .gap_2p5()
-                    .rounded(theme.radius)
-                    .text_sm()
-                    .cursor_pointer()
-                    .map(|el| {
-                        if on {
-                            el.bg(palette::row_selected()).text_color(theme.foreground).font_medium()
-                        } else {
-                            el.text_color(theme.muted_foreground).hover(|s| s.bg(palette::row_hover()).text_color(theme.foreground))
-                        }
-                    })
-                    .child(section_icon(ix).size(px(16.)).text_color(if on { palette::accent() } else { theme.muted_foreground }))
-                    .child(div().flex_1().child(tabs()[ix]))
-                    // Destinos activos: se ve de un vistazo adónde saldría el directo.
-                    .when(ix == 0 && active > 0, |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .rounded_full()
-                                .bg(palette::ok().opacity(0.14))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette::ok())
-                                .child(active.to_string()),
-                        )
-                    })
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
             }))
             .child(div().flex_1())
-            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Streamo ", env!("CARGO_PKG_VERSION"))))
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .font_features(super::tabular_figures())
+                    .text_color(p.text_muted)
+                    .child(concat!("Streamo ", env!("CARGO_PKG_VERSION"))),
+            )
     }
 }
 
@@ -210,7 +212,17 @@ impl SettingsView {
             cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
                 this.sync_dest_inputs(&main, window, cx);
                 this.sync_placeholders(window, cx);
+                this.mouse_permission = MainView::has_mouse_permission();
                 cx.notify();
+            }),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                if window.is_window_active() {
+                    let granted = MainView::has_mouse_permission();
+                    if this.mouse_permission != granted {
+                        this.mouse_permission = granted;
+                        cx.notify();
+                    }
+                }
             }),
             cx.observe(&twitch, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
@@ -232,13 +244,13 @@ impl SettingsView {
             if !matches!(ev, InputEvent::Change) {
                 return;
             }
-            if let Ok(kbps) = state.read(cx).value().trim().parse::<u32>() {
-                if (200..=100_000).contains(&kbps) {
-                    this.main.update(cx, |m, cx| {
-                        m.config.output.video_bitrate_kbps = kbps;
-                        m.settings_changed(cx);
-                    });
-                }
+            if let Ok(kbps) = state.read(cx).value().trim().parse::<u32>()
+                && (200..=100_000).contains(&kbps)
+            {
+                this.main.update(cx, |m, cx| {
+                    m.config.output.video_bitrate_kbps = kbps;
+                    m.settings_changed(cx);
+                });
             }
         }));
         let vertical_bitrate = cx.new(|cx| {
@@ -301,6 +313,7 @@ impl SettingsView {
             record_dir,
             youtube_client,
             english: crate::i18n::is_english(),
+            mouse_permission: MainView::has_mouse_permission(),
             _subs: subs,
         };
         for dest in &config.destinations {
@@ -496,18 +509,13 @@ fn choice<T: Clone + PartialEq + 'static>(
 }
 
 /// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
-fn group_title(title: &'static str, cx: &App) -> Div {
-    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
+fn group_title(title: &'static str, _cx: &App) -> Div {
+    components::section_caption(title).px_1()
 }
 
-/// Tarjeta con una fila por ajuste, separadas por una línea.
-fn card(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
-    let theme = cx.theme();
-    v_flex().rounded(theme.radius_lg).border_1().border_color(theme.border).bg(palette::panel()).children(
-        rows.into_iter()
-            .enumerate()
-            .map(|(i, row)| div().when(i > 0, |el| el.border_t_1().border_color(theme.border)).child(row)),
-    )
+/// Tarjeta Bento con una fila por ajuste, separadas por un hairline `divider`.
+fn card(rows: impl IntoIterator<Item = AnyElement>, _cx: &App) -> Div {
+    components::settings_card(rows)
 }
 
 /// Grupo de ajustes: su título y la tarjeta con sus filas.
@@ -566,12 +574,14 @@ fn dest_status(dest: &Destination, cx: &App) -> (&'static str, Hsla) {
 
 /// Etiqueta pequeña de una opción activa en un destino (modo prueba, Enhanced Broadcasting).
 fn tag(text: &'static str, color: Hsla) -> Div {
-    div().px_1p5().py_0p5().rounded(px(4.)).bg(color.opacity(0.14)).text_xs().font_medium().text_color(color).child(text)
+    let p = theme::current();
+    let bg = theme::blend_over(p.surface, color, if p.is_dark { 0.16 } else { 0.12 });
+    components::micro_tag(text, color, bg)
 }
 
 /// Lienzo que recibe un destino, con su icono.
-fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
-    let muted = cx.theme().muted_foreground;
+fn canvas_chip(canvas: Canvas, _cx: &App) -> Div {
+    let p = theme::current();
     let icon = match canvas {
         Canvas::Main => AppIcon::Monitor.icon(),
         Canvas::Vertical => AppIcon::Smartphone.icon(),
@@ -581,11 +591,13 @@ fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
         .gap_1()
         .px_1p5()
         .py_0p5()
-        .rounded(px(4.))
-        .bg(cx.theme().muted)
+        .rounded(p.radius_sm)
+        .bg(p.surface_raised)
+        .border_1()
+        .border_color(p.border)
         .text_xs()
-        .text_color(muted)
-        .child(icon.size(px(12.)).text_color(muted))
+        .text_color(p.text_secondary)
+        .child(icon.size(px(12.)).text_color(p.text_secondary))
         .child(canvas.label())
 }
 
@@ -721,16 +733,17 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         })
 }
 
-fn notice(text: &'static str, cx: &App) -> Div {
+fn notice(text: &'static str, _cx: &App) -> Div {
+    let p = theme::current();
     h_flex()
         .gap_2()
         .px_3()
         .py_2p5()
-        .rounded(cx.theme().radius_lg)
+        .rounded(p.radius_md)
         .border_1()
-        .border_color(palette::warn().opacity(0.25))
-        .bg(palette::warn().opacity(0.08))
-        .text_color(palette::warn())
+        .border_color(p.warn_caution_border)
+        .bg(p.warn_caution_soft)
+        .text_color(p.warn_caution)
         .text_xs()
         .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none())
         .child(div().flex_1().child(text))
@@ -1503,7 +1516,7 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
+        let missing_permission = (learning || !bindings.is_empty()) && !self.mouse_permission;
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
         let hide_notifications = m.config.hide_notifications;
@@ -1570,7 +1583,8 @@ impl SettingsView {
                             )
                         };
                         let box_el = notice(message, cx);
-                        el.child(if !::platform::input::PERMISSION_SETTINGS_URL.is_empty() {
+                        let perm_url = MainView::mouse_permission_settings_url();
+                        el.child(if !perm_url.is_empty() {
                             box_el.child(
                                 Button::new("mouse-permission")
                                     .xsmall()
@@ -1578,9 +1592,9 @@ impl SettingsView {
                                     .flex_none()
                                     .icon(IconName::ExternalLink)
                                     .label(tr("Dar permiso", "Grant permission"))
-                                    .on_click(|_, _, cx| {
-                                        ::platform::input::request_permission();
-                                        cx.open_url(::platform::input::PERMISSION_SETTINGS_URL);
+                                    .on_click(move |_, _, cx| {
+                                        MainView::request_mouse_permission();
+                                        cx.open_url(perm_url);
                                     }),
                             )
                         } else {
@@ -1653,6 +1667,227 @@ thread_local! {
     static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+impl SettingsView {
+    fn appearance_tab(&self, cx: &App) -> Div {
+        let main = &self.main;
+        let app = main.read(cx).config.ui.appearance.clone();
+        let p = theme::current();
+
+        // 6 curated 1-click studio preset cards (2 per row)
+        let preset_cards: Vec<AnyElement> = theme::PRESETS
+            .chunks(2)
+            .enumerate()
+            .map(|(row_ix, pair)| {
+                h_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .children(pair.iter().enumerate().map(|(col_ix, preset)| {
+                        let selected = app.preset == preset.id && app.mode == preset.mode && app.accent_rgb.is_none();
+                        let pid = preset.id;
+                        let is_dark = preset.mode == ThemeModeConfig::Dark;
+                        let bg_void = theme::rgb_u8(preset.bg_void_rgb);
+                        let surface = theme::rgb_u8(preset.surface_rgb);
+                        let accent = theme::rgb_u8(preset.accent_rgb);
+                        let highlight = theme::rgb_u8(preset.highlight_rgb);
+                        let border_c = if selected { p.accent } else { p.border };
+                        v_flex()
+                            .id(("theme-preset", row_ix * 2 + col_ix))
+                            .flex_1()
+                            .min_w_0()
+                            .p_3()
+                            .gap_2()
+                            .rounded(p.radius_lg)
+                            .bg(if selected { p.accent_soft } else { p.surface })
+                            .border_1()
+                            .border_color(border_c)
+                            .shadow(components::specular_rim(&p))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(if selected { p.accent } else { p.border_hover }))
+                            .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.apply_theme_preset(pid, cx)))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(div().size(px(14.)).rounded_full().bg(bg_void).border_1().border_color(p.border))
+                                            .child(div().size(px(14.)).rounded_full().bg(surface).border_1().border_color(p.border))
+                                            .child(div().size(px(14.)).rounded_full().bg(accent))
+                                            .child(div().size(px(10.)).rounded_full().bg(highlight)),
+                                    )
+                                    .child(components::micro_tag(
+                                        if is_dark { tr("OSCURO", "DARK") } else { tr("CLARO", "LIGHT") },
+                                        if selected { p.accent_ink } else { p.text_muted },
+                                        p.surface_raised,
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(preset.name),
+                                            )
+                                            .when(selected, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(p.accent_ink))),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_secondary).truncate().child(preset.tagline())),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        // Dark / Light mode segmented capsule
+        let mode_toggle = components::capsule()
+            .child(
+                components::pill_action(
+                    "mode-dark",
+                    None,
+                    tr("Obsidian Oscuro", "Obsidian Dark"),
+                    if app.mode == ThemeModeConfig::Dark { PillTone::Primary } else { PillTone::Ghost },
+                    26.,
+                )
+                .px_3()
+                .text_xs()
+                .on_click(on(main, |m, _: &ClickEvent, _, cx| m.set_theme_mode(ThemeModeConfig::Dark, cx))),
+            )
+            .child(
+                components::pill_action(
+                    "mode-light",
+                    None,
+                    tr("Alabaster Claro", "Alabaster Light"),
+                    if app.mode == ThemeModeConfig::Light { PillTone::Primary } else { PillTone::Ghost },
+                    26.,
+                )
+                .px_3()
+                .text_xs()
+                .on_click(on(main, |m, _: &ClickEvent, _, cx| m.set_theme_mode(ThemeModeConfig::Light, cx))),
+            );
+
+        // 8 accent swatches + Preset reset
+        let active_rgb = app.accent_rgb.unwrap_or_else(|| theme::find_preset(&app.preset).accent_rgb);
+        let swatches = h_flex()
+            .gap_1p5()
+            .items_center()
+            .flex_wrap()
+            .children(theme::ACCENT_SWATCHES.into_iter().enumerate().map(|(ix, (name, swatch_rgb))| {
+                let is_sel = active_rgb == swatch_rgb;
+                let fill_c = theme::rgb_u8(swatch_rgb);
+                let ink_c = theme::on_accent_for_rgb(swatch_rgb);
+                let ring_c = if is_sel { p.text_primary } else { theme::blend_over(p.surface, fill_c, 0.55) };
+                h_flex()
+                    .id(("accent-swatch", ix))
+                    .size(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(fill_c)
+                    .border_1()
+                    .border_color(ring_c)
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                    .when(is_sel, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(ink_c)))
+                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.set_accent_rgb(Some(swatch_rgb), cx)))
+            }))
+            .when(app.accent_rgb.is_some(), |el| {
+                el.child(
+                    components::pill_action("accent-reset", None, tr("Del preset", "Preset"), PillTone::Ghost, 22.)
+                        .px_2()
+                        .text_xs()
+                        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.set_accent_rgb(None, cx))),
+                )
+            });
+
+        // Corner radius presets
+        let radius_picker = components::capsule().children(
+            [
+                (8u8, tr("Nítido · 8", "Sharp · 8")),
+                (12u8, tr("Equilibrado · 12", "Balanced · 12")),
+                (16u8, tr("Suave · 16", "Soft · 16")),
+            ]
+            .into_iter()
+            .map(|(val, label)| {
+                components::pill_action(
+                    ("radius-opt", usize::from(val)),
+                    None,
+                    label,
+                    if app.corner_radius == val { PillTone::Primary } else { PillTone::Ghost },
+                    24.,
+                )
+                .px_2p5()
+                .text_xs()
+                .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.set_corner_radius(val, cx)))
+            }),
+        );
+
+        v_flex()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(group_title(tr("Presets de estudio", "Studio presets"), cx))
+                    .children(preset_cards),
+            )
+            .child(group(
+                tr("Color y modo", "Color & mode"),
+                [
+                    row(
+                        tr("Modo de color", "Color mode"),
+                        Some(tr("Cambia entre oscuro profundo y claro de estudio al instante.", "Switch between deep studio dark and daylight mode instantly.")),
+                        mode_toggle,
+                        cx,
+                    ),
+                    row(
+                        tr("Color de acento", "Accent color"),
+                        Some(tr("Tinta botones primarios, selecciones e indicadores activos.", "Tints primary buttons, selections, and active indicators.")),
+                        swatches,
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(group(
+                tr("Geometría y superficies", "Geometry & surfaces"),
+                [
+                    row(
+                        tr("Radio de esquinas", "Corner radius"),
+                        Some(tr("Redondeo de las tarjetas Bento y paneles.", "Roundness of Bento cards and panels.")),
+                        radius_picker,
+                        cx,
+                    ),
+                    row(
+                        tr("Bordes finos de 1 px", "1 px hairline borders"),
+                        Some(tr("Contornos opacos de alta precisión compatibles con Wayland.", "Wayland-safe opaque structural outlines.")),
+                        Switch::new("appearance-borders")
+                            .checked(app.borders_enabled)
+                            .on_change(on(main, |m, on: &bool, _, cx| m.set_borders_enabled(*on, cx))),
+                        cx,
+                    ),
+                    row(
+                        tr("Brillo especular superior", "Top specular rim"),
+                        Some(tr("Reflejo sutil de 1 px en el borde superior de cada tarjeta.", "Subtle 1 px top-edge highlight on elevated Bento cards.")),
+                        Switch::new("appearance-specular")
+                            .checked(app.specular_rim)
+                            .on_change(on(main, |m, on: &bool, _, cx| m.set_specular_rim(*on, cx))),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -1664,12 +1899,18 @@ impl Render for SettingsView {
             2 => self.video_tab(cx),
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
-            _ => self.mouse_tab(cx),
+            5 => self.mouse_tab(cx),
+            _ => self.appearance_tab(cx),
         };
-        let theme = cx.theme();
+        let p = theme::current();
+        let radius = p.radius_lg - px(1.);
         // La barra lateral la pinta `SettingsNav` (ver `open_with`): aquí la cabecera y el cuerpo.
         v_flex()
             .size_full()
+            .rounded_tr(radius)
+            .rounded_br(radius)
+            .overflow_hidden()
+            .bg(p.bg_void)
             .child(
                 v_flex()
                     .flex_none()
@@ -1679,10 +1920,12 @@ impl Render for SettingsView {
                     .pr_12()
                     .pt_6()
                     .pb_4()
+                    .rounded_tr(radius)
                     .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().text_xl().font_semibold().child(tabs()[tab]))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(section_lead(tab))),
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .child(div().text_xl().font_bold().text_color(p.text_primary).child(tabs()[tab]))
+                    .child(div().text_sm().text_color(p.text_secondary).child(section_lead(tab))),
             )
             .child(
                 div().flex_1().min_h_0().child(

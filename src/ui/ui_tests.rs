@@ -321,7 +321,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let slots = shell.read_with(cx, |shell, _| shell.meter_slots());
     let tracks: Vec<_> = slots.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
     for track in &tracks {
-        assert_eq!(f32::from(track.size.height), 4., "{track:?}");
+        assert_eq!(f32::from(track.size.height), 5., "{track:?}");
         assert!(f32::from(track.size.width) > 100., "{track:?}");
     }
     // L y R de cada canal, una debajo de otra; los canales, de arriba abajo.
@@ -354,7 +354,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..6 {
+    for tab in 0..7 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);
@@ -374,6 +374,47 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn theme_presets_and_command_palette_render(cx: &mut TestAppContext) {
+    use crate::config::ThemeModeConfig;
+
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            m.apply_theme_preset("alabaster-studio", cx);
+            assert_eq!(m.config.ui.appearance.mode, ThemeModeConfig::Light);
+            assert!(!super::theme::current().is_dark);
+        });
+        frame(window, cx);
+
+        main.update(cx, |m, cx| {
+            m.apply_theme_preset("heronite-ice", cx);
+            m.set_accent_rgb(Some([0x10, 0xB9, 0x81]), cx);
+            m.set_corner_radius(16, cx);
+            m.set_borders_enabled(false, cx);
+            m.set_specular_rim(false, cx);
+            assert!(super::theme::current().is_dark);
+            assert!(!super::theme::current().borders_enabled);
+        });
+        frame(window, cx);
+
+        main.update(cx, |m, cx| super::command_palette::open(m, window, cx));
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx), "command palette dialog opens");
+        window.close_dialog(cx);
+
+        main.update(cx, |m, cx| {
+            m.set_borders_enabled(true, cx);
+            m.set_specular_rim(true, cx);
+            m.set_corner_radius(12, cx);
+            m.apply_theme_preset("obsidian-studio", cx);
+        });
+        frame(window, cx);
+    })
+    .unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
@@ -657,8 +698,8 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
         assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
     }
-    // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
+    // Controles: además, 12 + 14 de margen (14 px a la derecha para el gutter del scrollbar).
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 34., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);
@@ -715,7 +756,7 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
     let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
     let bounds = vcx.debug_bounds("fps-status").expect("fps en la barra de estado");
     vcx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
-    vcx.update(|window, cx| frame(window, cx));
+    vcx.update(frame);
     let path = main.update(&mut vcx, |m, cx| {
         assert_eq!(m.config.video.fps, 30);
         m.set_fps(60, cx);
@@ -732,7 +773,7 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
         assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");
         path
     });
-    vcx.update(|window, cx| frame(window, cx));
+    vcx.update(frame);
     main.update(&mut vcx, |m, _| {
         m.engine.stop_record();
         m.engine.shutdown();
@@ -755,7 +796,7 @@ fn status_bar_numbers_keep_their_width(cx: &mut TestAppContext) {
             m.stats.render_fps = fps;
             cx.notify();
         });
-        vcx.update(|window, cx| frame(window, cx));
+        vcx.update(frame);
         ["fps-status", "gpu-status"].map(|selector| vcx.debug_bounds(selector).expect(selector))
     };
     let narrow = layout(1.1, 9., 1., 1.);
@@ -781,7 +822,7 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |s, _| s.main().clone());
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     assert!(cx.debug_bounds("resync-stream").is_none());
     let recording = main.update(&mut cx, |m, _| {
         let path = m.engine.start_record(&m.config).unwrap();
@@ -795,7 +836,7 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
         if msg.type_id == 9 && msg.timestamp >= 100 { break msg.timestamp; }
     };
     main.update(&mut cx, |m, cx| { m.stats = m.engine.stats(); cx.notify(); });
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     for _ in 0..2 {
         let button = cx.debug_bounds("resync-stream").expect("control visible en directo");
         cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
@@ -828,7 +869,7 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
         m.engine.shutdown();
         cx.notify();
     });
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     assert!(cx.debug_bounds("resync-stream").is_none());
 }
 
@@ -879,13 +920,13 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     let youtube = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::YouTube).unwrap());
     let row = cx.debug_bounds(format!("settings-dest-{youtube}").leak()).expect("fila de YouTube");
     cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     let input = cx.debug_bounds("youtube-client-id").expect("campo del Client ID");
     cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
     cx.simulate_input("abc.apps");
     main.read_with(&cx, |m, _| assert_eq!(m.config.youtube_client.id, "abc.apps"));
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
-    cx.update(|window, cx| frame(window, cx));
+    cx.update(frame);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -908,7 +949,7 @@ fn settings_destination_rows_expand(cx: &mut TestAppContext) {
     // Ajustes va cacheado: un frame sin cambios no vuelve a anotar sus límites.
     let redraw = |cx: &mut gpui_kit::VisualTestContext| {
         main.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| frame(window, cx));
+        cx.update(frame);
     };
     let click = |cx: &mut gpui_kit::VisualTestContext, selector: String| {
         redraw(cx);
@@ -970,7 +1011,7 @@ fn chat_source_styles(cx: &mut TestAppContext) {
         assert!(button.right() <= row.right(), "{name} cabe en el diálogo");
         cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
         cx.run_until_parked();
-        cx.update(|window, cx| frame(window, cx));
+        cx.update(frame);
         // Los campos toman los valores del estilo: ninguno lo deshace al aplicarse.
         assert_eq!(feed(&cx), ChatFeed::default().with_preset(preset), "{name}");
     }
@@ -1022,7 +1063,7 @@ fn whats_new_lists_every_version(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     let change = |version: &str, date: Option<&str>, sections: Vec<(&str, Vec<&str>)>| Changes {
         version: Version::parse(version).unwrap(),
-        page: format!("https://github.com/__KEEP_GH_REPO_STREAMO__/releases/tag/v{version}"),
+        page: format!("https://github.com/MichaelX17/Streamo/releases/tag/v{version}"),
         date: date.map(str::to_string),
         sections: sections
             .into_iter()
