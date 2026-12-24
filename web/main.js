@@ -1,7 +1,7 @@
 // Idioma (inglés o español), cabecera, enlace de descarga a la última versión
 // publicada y animaciones al hacer scroll.
 
-const REPO = "__KEEP_GH_REPO_STREAMO__";
+const REPO = "MichaelX17/Streamo";
 const root = document.documentElement;
 
 const ES = {

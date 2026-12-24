@@ -112,7 +112,9 @@ esac
 INSTALL=1
 [ "${1:-}" = "--no-install" ] && INSTALL=0
 
-cargo build --release
+# Nota: el bundle envía un único ejecutable `streamo` (firma/notarización única); el host
+# aislado de plugins OBS se lanza automáticamente vía `streamo --obs-host`.
+cargo build --release --bin streamo
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 

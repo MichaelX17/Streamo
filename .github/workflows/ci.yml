@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, production]
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +34,9 @@ jobs:
             python3 "${script}"
             echo "::endgroup::"
           done
+          echo "::group::.agents/skills/ui-design-system/audit_ui.py"
+          python3 .agents/skills/ui-design-system/audit_ui.py --strict-colors
+          echo "::endgroup::"
 
   build-and-test:
     name: Build & Test (${{ matrix.name }})
@@ -97,8 +100,8 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets
 
-      - name: Clippy (streamo-platform unsafe docs)
-        run: cargo clippy -p streamo-platform --all-targets -- -W clippy::undocumented_unsafe_blocks
+      - name: Clippy (platform & obs-compat unsafe docs)
+        run: cargo clippy -p streamo-platform -p streamo-obs-compat --all-targets -- -W clippy::undocumented_unsafe_blocks
 
       - name: Run tests
         run: cargo test --workspace -- --test-threads=4

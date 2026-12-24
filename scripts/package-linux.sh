@@ -62,6 +62,8 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
 	fi
 fi
 
+# Nota: los paquetes envían un único binario `streamo`; el host aislado de plugins OBS
+# se lanza automáticamente vía `streamo --obs-host` (`src/main.rs`, `obs-compat/src/client.rs`).
 if [ "$SKIP_BUILD" -eq 0 ]; then
 	cargo build --release --bin streamo
 fi
@@ -132,7 +134,7 @@ Installed-Size: $INSTALLED_KB
 Maintainer: Miguel Ángel Durán (midudev) <hola@midu.dev>
 Homepage: https://midu.live
 Depends: libc6, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0
-Recommends: ffmpeg, libpipewire-0.3-0, libpulse0, libfdk-aac2, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, xdg-desktop-portal
+Recommends: ffmpeg, libpipewire-0.3-0, libpulse0, libfdk-aac2, libspeexdsp1, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, xdg-desktop-portal
 Description: Lightweight live streaming and recording studio
  Native streaming and recording studio with hardware-accelerated wgpu
  compositing, RTMP/RTMPS multistreaming, Twitch Enhanced Broadcasting,

@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Repositorio de GitHub del que salen las versiones.
-pub const REPO: &str = "__KEEP_GH_REPO_STREAMO__";
+pub const REPO: &str = "MichaelX17/Streamo";
 #[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "dev.midu.streamo";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
@@ -702,7 +702,7 @@ mod tests {
     fn parses_the_github_answer() {
         let name = release_asset_name(&v("0.3.0"));
         let json = format!(
-            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/__KEEP_GH_REPO_STREAMO__/releases/tag/v0.3.0",
+            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/MichaelX17/Streamo/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
             {{"name":"{name}","browser_download_url":"https://x/z"}},
             {{"name":"{name}.sha256","browser_download_url":"https://x/s"}}]}}"#

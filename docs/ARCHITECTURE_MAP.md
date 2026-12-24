@@ -15,6 +15,7 @@ Static map of `midulive` (v0.4.0, Rust 2024, macOS 14+ arm64) + `web/` site. Kee
 - **`src/twitch/`** — Twitch API, IRC/EventSub chat, commands, HTTP client.
 - **`src/youtube/`** — YouTube API, live chat, OAuth PKCE (`pkce.rs`), emoji table (`emojis.rs`).
 - **`src/` misc** — `i18n.rs`, `logging.rs`, `obs_import.rs`, `selftest.rs`, `update.rs`.
+- **`crates/obs-compat/`** (`streamo-obs-compat`) — Out-of-process `libobs` plugin host (`--obs-host` self-spawn via `streamo`, plus standalone `streamo-obs-host` bin for dev/tests) with `dlopen`/`LoadLibraryExA` loader, SHM video transport, and virtual audio/video sources.
 - **`crates/platform/`** (`midulive-platform`) — 19 unsafe FFI modules wrapping Apple frameworks (`aac`, `av`, `capture`, `cf`, `cg`, `ci`, `cm`, `consts`, `cv`, `fs`, `input`, `iokit`, `metal`, `process`, `text`, `vision`, `vt`, `web`).
 - **`vendor/`** — Local patches for `gpui-pre` and `gpui-pre-apple` (`=0.3.12`), wired via `[patch.crates-io]`.
 - **`resources/`** — `Info.plist`, `entitlements.plist`, `AppIcon.icns`, `en.lproj/` & `es.lproj/` `InfoPlist.strings`, SVG/PNG icons, `youtube-emojis.tsv`.
@@ -44,5 +45,6 @@ No SQL/NoSQL database or migrations. All state lives in a single JSON file (`con
 ## Build & Release
 - **macOS build/test:** `cargo test`, `cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`.
 - **Licenses:** `./scripts/licenses.sh` (`cargo-about` + `about.toml` → `THIRD_PARTY_LICENSES.md`).
+- **Packaging (single-binary OBS host):** Linux (`scripts/package-linux.sh`), Windows (`scripts/package-windows.ps1` + `resources/windows/streamo.nsi`), and macOS (`scripts/bundle.sh`) all intentionally ship only the `streamo` binary; `obs-compat` self-spawns `streamo --obs-host` for out-of-process plugin isolation.
 - **App release:** `./scripts/release.sh <X.Y.Z>` (arm64 build, codesign, `notarytool`, GitHub Release, `midudev/homebrew-tap` cask).
 - **Web deploy:** `cf deploy .` or `npx wrangler deploy` inside `web/` (domains: `midu.live`, `www.midu.live`).

@@ -15,7 +15,7 @@
   </description>
   <launchable type="desktop-id">dev.midu.streamo.desktop</launchable>
   <url type="homepage">https://midu.live</url>
-  <url type="bugtracker">https://github.com/__KEEP_GH_REPO_STREAMO__/issues</url>
+  <url type="bugtracker">https://github.com/MichaelX17/Streamo/issues</url>
   <developer id="dev.midu">
     <name>Miguel Ángel Durán (midudev)</name>
   </developer>

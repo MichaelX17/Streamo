@@ -63,9 +63,11 @@ def main() -> int:
             if name in {"config.json", ".env", ".env.local"}:
                 errors.append(f"Secret/local file tracked in git: {line}")
 
-    # 3. Scan src/ and crates/platform/src/ for unsafe blocks/impls without // SAFETY:
-    rs_files = sorted((ROOT / "src").rglob("*.rs")) + sorted(
-        (ROOT / "crates/platform/src").rglob("*.rs")
+    # 3. Scan src/, crates/platform/src/, and crates/obs-compat/src/ for unsafe blocks/impls without // SAFETY:
+    rs_files = (
+        sorted((ROOT / "src").rglob("*.rs"))
+        + sorted((ROOT / "crates/platform/src").rglob("*.rs"))
+        + sorted((ROOT / "crates/obs-compat/src").rglob("*.rs"))
     )
     undoc: list[str] = []
     for path in rs_files:

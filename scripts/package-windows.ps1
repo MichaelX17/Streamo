@@ -57,6 +57,8 @@ if (-not $DryRun -and -not $SkipBuild) {
     }
 }
 
+# Note: release packages intentionally ship the single `streamo.exe` binary; out-of-process
+# OBS plugin hosting self-spawns `streamo.exe --obs-host` (`src/main.rs`, `obs-compat/src/client.rs`).
 if (-not $SkipBuild) {
     & cargo build --release --bin streamo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midudev/midulive/releases/latest"><b>Download Latest Release</b></a>
+  <a href="https://github.com/MichaelX17/Streamo/releases/latest"><b>Download Latest Release</b></a>
   &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
@@ -41,7 +41,7 @@ GPU-accelerated compositing (`wgpu` on Linux/Windows, `Metal` on macOS) and hard
 
 ## Install
 
-Download the latest package for your OS from [Releases](https://github.com/midudev/midulive/releases/latest):
+Download the latest package for your OS from [Releases](https://github.com/MichaelX17/Streamo/releases/latest):
 
 - **Linux (x86_64)**: download `Streamo-…-linux-x86_64.AppImage`, make it executable (`chmod +x`), and run it.
 - **Windows (x64)**: run `Streamo-…-windows-x64-setup.exe` (or use the portable `.zip`).
