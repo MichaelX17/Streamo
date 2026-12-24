@@ -2001,7 +2001,7 @@ fn text_card(text: &str, size: f32, rgb: u32) -> Option<Card> {
     text_block(text, &font, rgb).map(Card::text)
 }
 
-fn text_card_styled(text: &str, size: f32, rgb: u32, style: &crate::config::TextStyleConfig) -> Option<Card> {
+fn text_card_styled(text: &str, size: f32, rgb: u32, style: &crate::config::TextStyle) -> Option<Card> {
     let weight = if style.bold { platform::text::FontWeight::Bold } else { platform::text::FontWeight::Regular };
     let font = platform::text::system_font(size.clamp(4.0, 2000.0) as f64, weight, platform::text::FontDesign::System);
     text_block(text, &font, rgb).map(Card::text)

@@ -2,11 +2,13 @@
 
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
+#[cfg(target_os = "linux")]
+use crate::config::{AudioSourceKind, CameraBackendConfig, CameraFormatConfig};
 use crate::config::{
-    AudioSourceConfig, AudioSourceKind, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, CameraBackendConfig,
-    CameraFormatConfig, CameraSettings, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown, CountdownFont,
-    CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, MediaOptions, Platform, SlideShowConfig,
-    SlideTransition, SlideVisibilityBehavior, SourceKind, TextAlignConfig, TextStyle, TwitchAlertStyle, now_ms,
+    AudioSourceConfig, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, CameraSettings, ChatBackground, ChatFeed,
+    ChatPlatforms, ChatPreset, Countdown, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop,
+    Effects, Mask, MediaOptions, Platform, SlideShowConfig, SlideTransition, SlideVisibilityBehavior, SourceKind,
+    TextAlignConfig, TextStyle, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;

@@ -18,8 +18,11 @@ const EFF_GET_PARAM_NAME: i32 = 8;
 const EFF_SET_SAMPLE_RATE: i32 = 10;
 const EFF_SET_BLOCK_SIZE: i32 = 11;
 const EFF_MAINS_CHANGED: i32 = 12;
+#[cfg(target_os = "linux")]
 const EFF_EDIT_GET_RECT: i32 = 13;
+#[cfg(target_os = "linux")]
 const EFF_EDIT_OPEN: i32 = 14;
+#[cfg(target_os = "linux")]
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_GET_CHUNK: i32 = 23;
 const EFF_SET_CHUNK: i32 = 24;
@@ -27,6 +30,7 @@ const EFF_SET_CHUNK: i32 = 24;
 const AUDIO_MASTER_VERSION: i32 = 1;
 const AUDIO_MASTER_CURRENT_ID: i32 = 2;
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct ERect {
     top: i16,

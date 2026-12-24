@@ -4110,7 +4110,9 @@ impl Render for PreviewView {
                                 let rects = canvas_rects(bounds, &canvases);
                                 let scale = window.scale_factor();
                                 for ((canvas, rect), (_, size)) in rects.iter().zip(&canvases) {
+                                    #[allow(unused_mut)]
                                     let mut pw = ((f32::from(rect.size.width) * scale) as u32).min(size.0);
+                                    #[allow(unused_mut)]
                                     let mut ph = ((f32::from(rect.size.height) * scale) as u32).min(size.1);
                                     // En Linux/Windows (readback CPU -> atlas GPUI) acotar el lado largo a 832 px
                                     // (832×468) permite que dos tiles quepan simultáneamente en un atlas 1024×1024
@@ -5433,6 +5435,7 @@ impl Dock {
                 } else {
                     tr("Cámara", "Camera")
                 };
+                #[allow(unused_mut)]
                 let mut m = menu
                     .item(item(screen_label, AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
